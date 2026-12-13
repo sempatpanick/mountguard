@@ -36,7 +36,11 @@ fn migration_policy_and_audit_arguments() {
         let report: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(report["result"], "blocked");
         assert_eq!(report["mounts"][0]["state"], "missing");
-        assert!(report["references"]["items"].is_array());
+        let refs = &report["references"];
+        assert!(refs["items"].is_array());
+        for field in ["total", "detached_total", "permission_denied", "incomplete"] {
+            assert!(refs[field].is_u64());
+        }
     }
 }
 

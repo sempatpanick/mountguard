@@ -60,6 +60,10 @@ jobs:
           jq -e '.ok == false and .mounts[0].state == "missing"' report.json
           test -f packaging/systemd/mountguard.service
           test -f packaging/systemd/mountguard-recovery.service
+          test -f packaging/systemd/mountguard-inspector.socket
+          test -f packaging/systemd/mountguard-inspector@.service
+          test -f packaging/systemd/70-mountguard-inspector.conf
+          test -f packaging/systemd/80-mountguard-manage.conf
           test -f docs/recovery.md
           test -f packaging/systemd/mountguard-discover.service
           test -f packaging/systemd/mountguard-discover.timer

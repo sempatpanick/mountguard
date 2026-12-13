@@ -1,8 +1,8 @@
 //! Read-only migration preflight. Never run the controller or raw device tools.
 use crate::{
-    config::{Backend, Config},
+    config::{Backend, Config, valid_conflict_unit},
     diagnostics::State,
-    discovery, handoff, linux, mountinfo, protection, recovery, references,
+    discovery, handoff, inspector, linux, mountinfo, ownership, protection, recovery,
 };
 use serde::Serialize;
 use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt, path::Path};
@@ -14,19 +14,8 @@ struct Finding {
     detail: String,
 }
 
-fn valid_unit(name: &str) -> bool {
-    name.len() <= 255
-        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-@:".contains(&b))
-        && [".timer", ".service", ".path"]
-            .iter()
-            .any(|s| name.ends_with(s))
-}
-
 pub fn run(config: &Config, conflicts: &[String], json: bool) -> Result<u8, String> {
-    if conflicts.iter().any(|u| !valid_unit(u)) {
+    if conflicts.iter().any(|u| !valid_conflict_unit(u)) {
         return Err("provide exact service, path or timer unit names".into());
     }
     let raw = linux::table()?;
@@ -115,7 +104,16 @@ pub fn run(config: &Config, conflicts: &[String], json: bool) -> Result<u8, Stri
             )
         }
     }
-    for unit in conflicts {
+    for unit in &config.conflict_units {
+        match ownership::masked(unit) {
+            Ok(()) => add("info", unit, "masked and inactive, checked during control"),
+            Err(reason) => add("blocker", unit, &reason),
+        }
+    }
+    for unit in conflicts
+        .iter()
+        .filter(|u| !config.conflict_units.contains(u))
+    {
         let output = discovery::run(
             Backend::Systemd,
             &[
@@ -149,7 +147,14 @@ pub fn run(config: &Config, conflicts: &[String], json: bool) -> Result<u8, Stri
             )
         }
     }
-    if conflicts.is_empty() {
+    if config.services.iter().any(|s| s.manage) {
+        add(
+            "review",
+            "workloads",
+            "service control requires watch --manage-services, omitted by the default recovery unit",
+        );
+    }
+    if conflicts.is_empty() && config.conflict_units.is_empty() {
         add(
             "review",
             "host",
@@ -180,23 +185,54 @@ pub fn run(config: &Config, conflicts: &[String], json: bool) -> Result<u8, Stri
             )
         }
     }
-    let refs = references::scan(&entries, reports.iter().filter_map(|r| r.device.as_deref()))
-        .map_err(|e| format!("reference scan: {e}"))?;
-    if refs.incomplete > 0 || refs.truncated {
+    let source = if config.use_inspector {
+        "systemd inspector"
+    } else {
+        "local procfs"
+    };
+    add("info", "processes", source);
+    let refs = inspector::scan(
+        config.use_inspector,
+        &entries,
+        reports.iter().filter_map(|r| r.device.as_deref()),
+    )
+    .map_err(|e| format!("{source} reference scan: {e}"))?;
+    if refs.permission_denied > 0 {
         add(
             "blocker",
             "processes",
-            "incomplete process scan or truncated reference list",
+            &format!(
+                "permission denied for {} processes, check procfs access under the intended service permissions",
+                refs.permission_denied
+            ),
+        );
+    }
+    if refs.incomplete > refs.permission_denied {
+        add(
+            "blocker",
+            "processes",
+            "incomplete process scan, inspect kernel support and process access",
         )
     }
-    if refs.items.iter().any(|r| r.detached) {
+    if refs.truncated {
+        add(
+            "review",
+            "processes",
+            &format!(
+                "showing {} of {} references, detached references first, totals cover the full scan",
+                refs.items.len(),
+                refs.total
+            ),
+        );
+    }
+    if refs.detached_total > 0 {
         add(
             "blocker",
             "processes",
             "detached or hidden disk references, inspect before migration",
         )
     }
-    if !refs.items.is_empty() {
+    if refs.total > 0 {
         add(
             "review",
             "processes",
@@ -236,8 +272,8 @@ mod tests {
     #[test]
     fn rejects_globs_options_and_unrelated_units() {
         for u in ["*.timer", "--help", "../watch.service", "reboot.target"] {
-            assert!(!valid_unit(u))
+            assert!(!valid_conflict_unit(u))
         }
-        assert!(valid_unit("volume-reconcile.timer"));
+        assert!(valid_conflict_unit("volume-reconcile.timer"));
     }
 }

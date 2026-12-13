@@ -1,0 +1,21 @@
+[Unit]
+Description=MountGuard single process reference scan
+
+[Service]
+Type=exec
+User=root
+ExecStart=/usr/local/bin/mountguard inspect-references
+StandardInput=socket
+StandardOutput=inherit
+StandardError=journal
+RuntimeMaxSec=20s
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+# Stay in the caller's host mount namespace. Only procfs metadata is needed.
+SystemCallFilter=~@mount @debug process_vm_readv process_vm_writev pidfd_getfd
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+UMask=0077

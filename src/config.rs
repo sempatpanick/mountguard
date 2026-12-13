@@ -4,6 +4,10 @@ use std::collections::HashSet;
 #[derive(Debug, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_inspector: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_units: Vec<String>,
     pub mounts: Vec<Mount>,
     #[serde(default)]
     pub services: Vec<Service>,
@@ -85,6 +89,17 @@ impl Default for Recovery {
             max_delay_secs: 60,
         }
     }
+}
+
+pub fn valid_conflict_unit(name: &str) -> bool {
+    name.len() <= 255
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-@:".contains(&b))
+        && [".timer", ".service", ".path"]
+            .iter()
+            .any(|s| name.ends_with(s))
 }
 
 impl Config {
@@ -293,6 +308,22 @@ impl Config {
                 return Err(format!("{}: recovery requires a unique UUID", mount.name));
             }
         }
+        let mut competitors = HashSet::new();
+        for unit in &config.conflict_units {
+            if !valid_conflict_unit(unit)
+                || !competitors.insert(unit)
+                || members.contains(unit)
+                || targets.contains(&(Backend::Systemd, unit))
+                || matches!(
+                    unit.as_str(),
+                    "mountguard.service" | "mountguard-recovery.service"
+                )
+            {
+                return Err(format!(
+                    "invalid, duplicate or overlapping conflict unit {unit:?}"
+                ));
+            }
+        }
         Ok(config)
     }
 }
@@ -301,6 +332,25 @@ impl Config {
 mod tests {
     use super::*;
     const SAMPLE: &str = include_str!("../examples/mountguard.toml");
+
+    #[test]
+    fn optional_host_checks_preserve_old_checkpoint_keys() {
+        let previous = serde_json::to_string(&Config::parse(SAMPLE).unwrap()).unwrap();
+        assert!(!previous.contains("conflict_units"));
+        assert!(!previous.contains("use_inspector"));
+        let input = format!("use_inspector=true\nconflict_units=['legacy.timer']\n{SAMPLE}");
+        let c = Config::parse(&input).unwrap();
+        assert!(c.use_inspector);
+        assert_eq!(c.conflict_units, ["legacy.timer"]);
+        for bad in [
+            "*.timer",
+            "legacy.timer','legacy.timer",
+            "mountguard.service",
+            "--help",
+        ] {
+            assert!(Config::parse(&input.replace("legacy.timer", bad)).is_err());
+        }
+    }
 
     #[test]
     fn recovery_is_explicit_and_bounded() {

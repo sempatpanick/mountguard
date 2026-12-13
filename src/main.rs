@@ -12,11 +12,15 @@ mod events;
 #[cfg(target_os = "linux")]
 mod handoff;
 #[cfg(target_os = "linux")]
+mod inspector;
+#[cfg(target_os = "linux")]
 mod linux;
 #[cfg(any(target_os = "linux", test))]
 mod mountinfo;
 #[cfg(target_os = "linux")]
 mod orphans;
+#[cfg(target_os = "linux")]
+mod ownership;
 #[cfg(target_os = "linux")]
 mod protection;
 #[cfg(target_os = "linux")]
@@ -55,6 +59,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Handle one reference scan on a systemd connection
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    InspectReferences,
     /// Print an example TOML configuration to stdout
     Init,
     /// Validate a configuration without accessing storage
@@ -149,6 +157,10 @@ fn run(cli: &Cli) -> Result<u8, String> {
         }
         print!("{}", include_str!("../examples/mountguard.toml"));
         return Ok(0);
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(cli.command, Command::InspectReferences) {
+        return inspector::serve().map(|()| 0);
     }
     #[cfg(target_os = "linux")]
     if matches!(cli.command, Command::Orphans) {
@@ -327,6 +339,9 @@ fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
                 io::stdout().flush().map_err(|e| e.to_string())
             },
             |sample, phase| {
+                if *manage_services || *recover {
+                    ownership::check(config)?;
+                }
                 if *manage_services || *dry_run {
                     match sample {
                         Ok(reports) => controller.update(config, reports, *dry_run, &events)?,

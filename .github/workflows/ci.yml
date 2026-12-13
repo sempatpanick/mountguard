@@ -40,3 +40,4 @@ jobs:
         run: |
           sudo bash tests/systemd-group.sh target/release/mountguard --disposable-vm
           sudo bash tests/systemd-handoff.sh target/release/mountguard --disposable-vm
+          sudo bash tests/systemd-inspector.sh target/release/mountguard --disposable-vm

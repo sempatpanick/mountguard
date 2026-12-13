@@ -235,6 +235,10 @@ impl Controller {
                         let fstab =
                             fs::read_to_string("/etc/fstab").map_err(|_| "cannot inspect fstab")?;
                         options(&fstab, mount)?;
+                        if !dry {
+                            crate::ownership::check(config)
+                                .map_err(|_| "cannot verify recovery ownership before cleanup")?;
+                        }
                         stale::cleanup(mount, self.witnesses.get(name), dry)
                     })
                 };
@@ -539,10 +543,17 @@ fn released(
     {
         crate::handoff::inactive(config, group).map_err(|_| "waiting for systemd group release")?;
     }
-    let refs = crate::references::scan(&entries, old.into_iter())
-        .map_err(|_| "process reference scan failed")?;
-    if refs.incomplete > 0 || !refs.items.is_empty() {
-        return Err("old disk references or incomplete process scan, inspect manually");
+    let refs =
+        crate::inspector::scan(config.use_inspector, &entries, old.into_iter()).map_err(|_| {
+            if config.use_inspector {
+                "inspector unavailable or scan failed, check socket and journal"
+            } else {
+                "process reference scan failed"
+            }
+        })?;
+    refs.require_release()?;
+    if linux::table().as_ref() != Ok(&table) {
+        return Err("mount table changed during release checks");
     }
     Ok(())
 }
@@ -582,6 +593,14 @@ fn recover(
     let Ok(fresh) = crate::snapshot(config) else {
         return Ok(Outcome::Attempted("inspection failed before mount"));
     };
+    if mount.recovery.wait_for_release && released(config, mount, previous_device, false).is_err() {
+        return Ok(Outcome::Attempted("host release changed, mount refused"));
+    }
+    if crate::ownership::check(config).is_err() {
+        return Ok(Outcome::Attempted(
+            "cannot verify recovery ownership, mount refused",
+        ));
+    }
     if !device(mount).is_ok_and(|(path, id)| path == source && id == number)
         || fs::read_to_string("/etc/fstab").as_ref().ok() != Some(&fstab)
     {
@@ -589,9 +608,6 @@ fn recover(
     }
     if let Err(reason) = safe_target(mount, &number, &fresh) {
         return Ok(Outcome::Attempted(reason));
-    }
-    if mount.recovery.wait_for_release && released(config, mount, previous_device, false).is_err() {
-        return Ok(Outcome::Attempted("host release changed, mount refused"));
     }
     let result = tool("/usr/bin/mount")
         .args([

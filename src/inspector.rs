@@ -1,0 +1,136 @@
+//! One bounded metadata request per root-only systemd socket connection.
+//! Neither side accepts paths, PIDs, commands or a configurable endpoint.
+use crate::{
+    linux,
+    mountinfo::{self, Entry},
+    references::{self, Scan},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::{self, Read, Write},
+    net::Shutdown,
+    os::unix::{
+        fs::{FileTypeExt, MetadataExt},
+        net::UnixStream,
+    },
+    time::Duration,
+};
+
+const SOCKET: &str = "/run/mountguard-inspector.sock";
+const LIMIT: u64 = 65536;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    version: String,
+    mount_ns: u64,
+    pid_ns: u64,
+    devices: Vec<String>,
+}
+
+fn request(devices: Vec<String>) -> io::Result<Request> {
+    Ok(Request {
+        version: env!("CARGO_PKG_VERSION").into(),
+        mount_ns: fs::metadata("/proc/self/ns/mnt")?.ino(),
+        pid_ns: fs::metadata("/proc/self/ns/pid")?.ino(),
+        devices,
+    })
+}
+
+fn read_message(reader: impl Read) -> io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    reader.take(LIMIT + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > LIMIT {
+        return Err(io::Error::other("inspector message too large"));
+    }
+    Ok(data)
+}
+
+fn respond(input: &[u8]) -> Result<Scan, String> {
+    let req: Request = serde_json::from_slice(input).map_err(|_| "invalid inspector request")?;
+    let local = request(Vec::new()).map_err(|e| e.to_string())?;
+    if req.version != local.version || req.mount_ns != local.mount_ns || req.pid_ns != local.pid_ns
+    {
+        return Err("inspector version or namespace mismatch".into());
+    }
+    for device in &req.devices {
+        if !device
+            .split_once(':')
+            .is_some_and(|(a, b)| a.parse::<u32>().is_ok() && b.parse::<u32>().is_ok())
+        {
+            return Err("invalid inspector device number".into());
+        }
+    }
+    let table = linux::table()?;
+    let entries = mountinfo::parse(&table)?;
+    let result = references::scan(&entries, req.devices.iter().map(String::as_str))
+        .map_err(|e| e.to_string())?;
+    if table != linux::table()? {
+        return Err("mount table changed during reference scan".into());
+    }
+    Ok(result)
+}
+
+pub fn serve() -> Result<(), String> {
+    let bytes = read_message(io::stdin().lock()).map_err(|e| e.to_string())?;
+    let result = respond(&bytes);
+    serde_json::to_writer(io::stdout().lock(), &result).map_err(|e| e.to_string())
+}
+
+pub fn scan<'a>(
+    use_inspector: bool,
+    entries: &[Entry],
+    devices: impl Iterator<Item = &'a str>,
+) -> io::Result<Scan> {
+    if !use_inspector {
+        return references::scan(entries, devices);
+    }
+    let dir = fs::symlink_metadata("/run")?;
+    let meta = fs::symlink_metadata(SOCKET)?;
+    if !dir.is_dir()
+        || dir.uid() != 0
+        || dir.mode() & 0o022 != 0
+        || !meta.file_type().is_socket()
+        || meta.uid() != 0
+        || meta.mode() & 0o077 != 0
+    {
+        return Err(io::Error::other("unsafe inspector socket or parent"));
+    }
+    let payload = serde_json::to_vec(&request(devices.map(str::to_owned).collect())?)?;
+    if payload.len() as u64 > LIMIT {
+        return Err(io::Error::other("too many devices for inspector"));
+    }
+    let mut stream = UnixStream::connect(SOCKET)?;
+    let timeout = Some(Duration::from_secs(20));
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)?;
+    stream.write_all(&payload)?;
+    stream.shutdown(Shutdown::Write)?;
+    let bytes = read_message(stream)?;
+    let result: Result<Scan, String> = serde_json::from_slice(&bytes)?;
+    result.map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_accept_same_version_namespace_and_device_numbers() {
+        let mut req = request(vec!["8:1".into()]).unwrap();
+        let check = |r: &Request| respond(&serde_json::to_vec(r).unwrap());
+        req.mount_ns += 1;
+        assert!(check(&req).is_err());
+        req.mount_ns -= 1;
+        req.pid_ns += 1;
+        assert!(check(&req).is_err());
+        req.pid_ns -= 1;
+        req.version.clear();
+        assert!(check(&req).is_err());
+        req.version = env!("CARGO_PKG_VERSION").into();
+        req.devices.push("/dev/anything".into());
+        assert!(check(&req).is_err());
+        assert!(read_message(io::repeat(0)).is_err());
+    }
+}

@@ -1,30 +1,75 @@
 //! Inspect process references without reading files, command lines or link targets.
 use crate::mountinfo::Entry;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, ffi::CString, fs, io, path::Path};
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Deserialize, Debug)]
 pub struct Reference {
     pid: u32,
-    kind: &'static str,
+    kind: String,
     device: String,
     mount_id: u64,
     pub detached: bool,
 }
 
-#[derive(Default, Serialize)]
+const SAMPLE_LIMIT: usize = 256;
+
+#[derive(Default, Serialize, Deserialize)]
 pub struct Scan {
     pub items: Vec<Reference>,
+    pub total: usize,
+    pub detached_total: usize,
+    pub permission_denied: usize,
     pub incomplete: usize,
     pub other_namespaces: usize,
     pub truncated: bool,
 }
 
 impl Scan {
+    // Count the entire scan. Keep detached entries at the front of the
+    // bounded sample, displacing ordinary entries even late in the scan.
+    fn record(&mut self, r: Reference) {
+        self.total += 1;
+        let index = self.detached_total;
+        self.detached_total += usize::from(r.detached);
+        if self.items.len() < SAMPLE_LIMIT {
+            let end = self.items.len();
+            let detached = r.detached;
+            self.items.push(r);
+            if detached {
+                self.items.swap(index, end);
+            }
+        } else {
+            self.truncated = true;
+            if r.detached && index < SAMPLE_LIMIT {
+                self.items[index] = r;
+            }
+        }
+    }
+
+    pub fn require_release(&self) -> Result<(), &'static str> {
+        if self.permission_denied > 0 {
+            Err("process inspection denied, check procfs permissions or inspector")
+        } else if self.incomplete > 0 {
+            Err("incomplete process scan, inspect manually")
+        } else if self.detached_total > 0 {
+            Err("detached disk references remain, inspect before recovery")
+        } else if self.total > 0 {
+            Err("waiting for old disk references to close")
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn print(&self) {
         println!(
-            "Process scan: {} incomplete, {} in other namespaces",
-            self.incomplete, self.other_namespaces
+            "Process scan: {} references ({} detached, {} shown), {} incomplete ({} permission denied), {} in other namespaces",
+            self.total,
+            self.detached_total,
+            self.items.len(),
+            self.incomplete,
+            self.permission_denied,
+            self.other_namespaces
         );
         for r in &self.items {
             println!(
@@ -85,7 +130,7 @@ pub fn scan<'a>(entries: &[Entry], devices: impl Iterator<Item = &'a str>) -> io
                 out.other_namespaces += 1;
                 return Ok(());
             }
-            let mut visit = |kind, path: &Path| -> io::Result<()> {
+            let mut visit = |kind: &str, path: &Path| -> io::Result<()> {
                 let (device, mount_id) = match identity(path) {
                     Ok(Some(pair)) => pair,
                     Ok(None) => return Ok(()),
@@ -94,17 +139,13 @@ pub fn scan<'a>(entries: &[Entry], devices: impl Iterator<Item = &'a str>) -> io
                 };
                 let detached = !visible.contains(&(mount_id, device.as_str()));
                 if detached || devices.contains(device.as_str()) {
-                    if out.items.len() < 256 {
-                        out.items.push(Reference {
-                            pid,
-                            kind,
-                            device,
-                            mount_id,
-                            detached,
-                        });
-                    } else {
-                        out.truncated = true
-                    }
+                    out.record(Reference {
+                        pid,
+                        kind: kind.into(),
+                        device,
+                        mount_id,
+                        detached,
+                    });
                 }
                 Ok(())
             };
@@ -119,7 +160,10 @@ pub fn scan<'a>(entries: &[Entry], devices: impl Iterator<Item = &'a str>) -> io
         if let Err(e) = inspect()
             && !transient(&e)
         {
-            out.incomplete += 1
+            out.incomplete += 1;
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                out.permission_denied += 1;
+            }
         }
     }
     Ok(out)
@@ -128,6 +172,47 @@ pub fn scan<'a>(entries: &[Entry], devices: impl Iterator<Item = &'a str>) -> io
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn detached_references_displace_ordinary_samples_without_losing_counts() {
+        let mut scan = Scan::default();
+        assert!(scan.require_release().is_ok());
+        for pid in 1..=800 {
+            scan.record(Reference {
+                pid,
+                kind: "fd".into(),
+                device: "8:1".into(),
+                mount_id: 23,
+                detached: pid > 500,
+            });
+            if pid == 500 {
+                assert!(scan.truncated);
+                assert_eq!(scan.detached_total, 0);
+                assert!(scan.require_release().is_err());
+            }
+            if pid == 502 {
+                assert_eq!(scan.items[1].pid, 502);
+                assert_eq!(scan.detached_total, 2);
+            }
+        }
+        assert_eq!(scan.total, 800);
+        assert_eq!(scan.detached_total, 300);
+        assert_eq!(scan.items.len(), SAMPLE_LIMIT);
+        assert!(scan.items.iter().all(|r| r.detached));
+        assert!(scan.require_release().is_err());
+    }
+
+    #[test]
+    fn partial_visibility_never_qualifies_as_release() {
+        for denied in [0, 1] {
+            let scan = Scan {
+                incomplete: 1,
+                permission_denied: denied,
+                ..Default::default()
+            };
+            assert!(scan.require_release().is_err());
+        }
+    }
+
     #[test]
     fn running_process_reference_is_inspectable() {
         // A tmpfs or overlay root has a synthetic major and is filtered.

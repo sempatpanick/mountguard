@@ -268,6 +268,7 @@ impl Verifier {
 }
 
 fn change(
+    config: &Config,
     target: &Service,
     stopped_id: Option<&str>,
     recheck: impl FnOnce() -> bool,
@@ -283,6 +284,7 @@ fn change(
         return Ok(None);
     }
     group_state(target, current.running)?;
+    crate::ownership::check(config)?;
     if !recheck() {
         return Err("mount state changed during service check".into());
     }
@@ -446,7 +448,7 @@ impl Controller {
                 } else {
                     id
                 };
-                change(service, id, || {
+                change(config, service, id, || {
                     let required = if id.is_some() {
                         Health::Verified
                     } else {

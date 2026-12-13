@@ -1,0 +1,13 @@
+[Unit]
+Description=MountGuard root-only process inspection socket
+
+[Socket]
+ListenStream=/run/mountguard-inspector.sock
+SocketMode=0600
+SocketUser=root
+Accept=yes
+RemoveOnStop=yes
+MaxConnections=8
+
+[Install]
+WantedBy=sockets.target

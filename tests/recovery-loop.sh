@@ -127,6 +127,14 @@ test "$(grep -c 'mount command completed' history/events.jsonl)" = 1
     "$mg" -c migration audit --json >audit
     grep -q 'shared=true parent_shared=true aliases=1 submounts=1' audit
     test ! -e recovery.json
+    # Ordinary descriptors can fill the sample without blocking audit.
+    (
+        for _ in {1..300}; do exec {fd}<"$target"; done
+        "$mg" -c migration audit --json >busy
+        grep -q '"truncated":true' busy
+        grep -q '"detached_total":0' busy
+        grep -q '"result":"review"' busy
+    )
     # Only detach this disposable private alias, with a held cwd and fd.
     mount --bind "$target/logs" held
     mount --make-private held
@@ -141,6 +149,20 @@ test "$(grep -c 'mount command completed' history/events.jsonl)" = 1
         grep -q '"kind":"cwd"' "$dir/refs"
         grep -q '"kind":"fd"' "$dir/refs"
     )
+    # Explicit inspector selection never falls back, even as full root.
+    { echo 'use_inspector=true'; cat migration; } >restricted
+    umount "$target/merged"
+    umount journal
+    umount "$target"
+    rc=0
+    "$mg" -c restricted watch --recover --count 1 >out 2>log || rc=$?
+    test "$rc" = 1
+    grep -q 'inspector unavailable' log
+    if mountpoint -q "$target"; then exit 1; fi
+    "$mg" -c migration watch --recover --count 1
+    mount --make-shared "$target"
+    mount --bind "$target/logs" journal
+    mount -t overlay overlay -o "lowerdir=$dir/lower,upperdir=$dir/upper,workdir=$dir/work" "$target/merged"
     mkdir simulated-loss
     "$mg" -c migration watch --recover --interval 2 --count 6 --json >snapshot 2>changes &
     watcher=$!
