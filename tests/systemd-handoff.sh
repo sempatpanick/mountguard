@@ -83,8 +83,23 @@ mount -o nodev,nosuid,noexec "$loop" data
 systemctl is-active "$group"
 systemctl is-active "$worker"
 "$mg" -c policy health --json | grep -q '"ok":true'
-# An intentionally stopped group must stay down on a new controller start.
+# Standalone stop during a healthy poll must revoke the prior witness,
+# even if the disk disappears later in the same controller lifetime.
+: >log
+"$mg" -c policy watch --manage-services --interval 1 --state-dir "$dir/state" >snapshot 2>log &
+watcher=$!
+wait_for 'health verified'
 systemctl stop "$group"
+wait_for 'waiting for verified systemd state'
+systemctl stop "$unit"
+sleep 2
+mount -o nodev,nosuid,noexec "$loop" data
+wait_for 'health check failed'
+if grep -q 'observed systemd stop' log; then exit 1; fi
+kill "$watcher"
+wait "$watcher" || test "$?" = 143
+watcher=
+# It must also stay down on a new controller start.
 rc=0
 "$mg" -c policy watch --manage-services --count 1 --state-dir "$dir/state" || rc=$?
 test "$rc" = 1

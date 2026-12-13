@@ -77,6 +77,25 @@ An exact unit must be **masked and inactive**. An inactive service alone can sti
 
 Live recovery and service control check this list each inspection and again before acting. A failed poll check exits with code 2. This guard cannot detect unlisted owners, prevent a later change or stop a script invoked directly. Inventory timers, device rules, cron and boot jobs. Separate readiness checks and device tuning from legacy recovery before retiring any shared script. Preserve workload dependencies and keep one owner for mounting. Document how to stop the new controller and restore the original owner before testing cutover.
 
+## Single-boot trial
+
+For a supervised trial with an existing systemd owner, preserve its persistent unit files, startup links and device rules. First verify that **every** old trigger goes through a declared conflict unit. A direct script invocation bypasses masking. Keep the trial controller, its configuration and any trial-only inspector or reference units volatile. Check that no persistent service starts this controller at boot. Use a system with a fresh `/run` each boot and test its fallback on disposable storage.
+
+1. List the exact competing units in `conflict_units`. Include both the trigger and the service it invokes. Validate the candidate, capture the baseline and inspect every audit finding. Prepare the generator in a trusted private directory on independent storage.
+
+   ```sh
+   mountguard -c proposed.toml trial-generator > mountguard-trial
+   sh -n mountguard-trial
+   cat mountguard-trial
+   ```
+
+2. The command prints a script and makes no system changes. Review every name. Require a healthy disk, an independent backup, console access and an approved rollback window. Keep the new controller stopped. Stop the old timer or path trigger, drain outstanding recovery jobs and exclude concurrent changes. Do not disable boot links.
+3. Check that the destination is unused, including symlinks. Install the reviewed generator as root, mode 0755, at **exactly** `/run/systemd/system-generators/mountguard-trial` under a trusted directory. Reload the system manager. The [generator](https://man7.org/linux/man-pages/man7/systemd.generator.7.html) emits early masks so they precede definitions under `/etc/systemd/system` in the [unit search path](https://man7.org/linux/man-pages/man5/systemd.unit.5.html). The generator runs again at each daemon reload. Keep it in place throughout the trial. Regenerate it if the reviewed list changes.
+4. Verify each exact unit is masked **and** inactive, check pending jobs again and repeat the audit. If there is any unexpected finding or the generator failed, roll back. Start the separate runtime controller only after all checks pass. Confirm the same mount ID, active workloads and application health. Keep the operator present. A device event directed at a masked service can fail during the trial.
+5. **Roll back** by stopping the trial controller, confirming its process and jobs have exited, and withdrawing its runtime unit. Check the disk before exposing the original owner. Remove only the reviewed trial generator and reload the manager. Verify original unit paths, hashes and boot links. Restore the previously active triggers, check their next runs and confirm the candidate audit again reports the old owner. If storage is unsafe, keep control suspended and investigate from the console.
+
+After a reboot the runtime generator, masks and runtime controller disappear together. The host's original startup policy decides what runs. This cannot revive a disabled owner, guarantee a late disk will mount or repair a faulty boot policy. A controller crash without reboot leaves the masks in place and requires operator action.
+
 ## Shared mounts and host-owned teardown
 
 Use `wait_for_release = true` under `[mounts.recovery]` when the host is responsible for removing the old mount. Set `escalate_after_secs` to a finite deadline and leave `cleanup_stale` off. These settings are mutually exclusive. Check [mount propagation](https://man7.org/linux/man-pages/man7/mount_namespaces.7.html) across all affected namespaces before enabling any mount operation.
@@ -98,10 +117,18 @@ The normal [group checks](advanced-recovery.md#recover-a-workload-group) still a
 Enable `resume_after_loss = true` only on a managed, verified systemd group. This selects host-controlled stops. Run the controller with `--manage-services` to authorize starts. The standard observation service and the packaged recovery unit leave service management off. For an approved combined controller, review [80-mountguard-manage.conf](../packaging/systemd/80-mountguard-manage.conf) before adding it to the recovery unit's drop-in directory. It replaces the command and authorizes every explicitly managed workload. Check for conflicting local overrides.
 
 1. While storage matches, MountGuard must observe the target and all members active. It records the systemd activation timestamp in memory. A startup with missing storage cannot establish this evidence.
-2. During an observed missing mount or missing device, it waits for systemd to stop the whole group. It requires the same activation timestamp, exact membership, matching bindings and a fresh storage check. A wrong device, read-only state or inspection gap cannot establish a new handoff.
+2. A bound mount can wait for worker shutdown while still present. If the group stops during that interval, a waiting or running stop job for the exact required mount can preserve prior evidence across polls. A standalone group stop observed with storage present and no matching job clears the evidence. A pending job alone never authorizes a start. MountGuard must observe actual absence, the same activation timestamp, exact membership, matching bindings and a fresh storage check. A wrong device, read-only state or inspection gap cannot establish a new handoff.
 3. After every required mount matches again, MountGuard rechecks the inactive group and timestamp and consumes permission before requesting one start. A changed activation, partial stop, missing timestamp or failed start requires review. `--state-dir` preserves an already confirmed handoff across a controller restart in the same boot. A manager that unloads inactive units can lose timestamp evidence.
 
 This policy infers a stop from observations. Systemd does not establish the operator's intent through these properties. A manual stop coinciding with disk loss can qualify. Suspend management before intentional maintenance. If the host already starts the group, leave this policy off.
+
+### Failed cleanup
+
+By default a failed member blocks release. Investigate the failed command and make cleanup safe to repeat when possible. For an explicitly reviewed service whose shutdown can report a harmless nonzero exit after its work is complete, a group may set `allow_failed_stops = ["archive-api.service"]`. Keep the list empty if nonzero cleanup could mean lost writes or unfinished work.
+
+Only an exact listed, loaded service in failed state with an exit-code result can qualify. Its main command must have exited normally with status zero. It must have entered active state by the group's activation and left active state at or after that activation. Systemd must report zero main and control PIDs, no control group and no queued job. Missing evidence blocks the exception. The target must still be inactive and every other member must pass its release checks. The exception is limited to release and a previously authorized resume. Health still requires active members. MountGuard never resets failures or overrides systemd rate limits.
+
+Keep host release checks enabled for shared mounts. Inspect the journal, storage references and applications separately. Systemd properties alone cannot establish that cleanup was harmless.
 
 ## Before authorizing a cutover
 

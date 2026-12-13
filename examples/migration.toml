@@ -22,4 +22,6 @@ mounts = ["archive"]
 custom_target = true
 manage = true
 resume_after_loss = true
+# Only for reviewed service cleanup failures. See docs/migration.md.
+# allow_failed_stops = ["archive-api.service"]
 verify = true

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.0 — 2026-12-14
+
+- Preserve an observed active systemd group through ordered teardown when the exact required mount has a pending stop job. A restart still requires verified loss, release, matching activation and healthy storage.
+- Add `allow_failed_stops` for individually reviewed services whose main command exited cleanly and whose failed cleanup left no reported processes, control group or job. The default continues to block failed members.
+- Add `trial-generator` to print runtime-only systemd masks for declared conflict units. Supervised trials can leave the previous owner's boot files intact.
+- Exercise delayed teardown, failed cleanup, automatic ext4 recovery, workload restoration and rollback on disposable x86-64 and ARM64 runners.
+
 ## 0.8.0 — 2026-12-13
 
 - Count all observed process references and put detached references first in the 256-item sample. Sample size alone no longer blocks migration. Incomplete scans and detached references still block it.

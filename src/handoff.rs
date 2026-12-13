@@ -100,6 +100,16 @@ struct Witness {
     stopping: Option<String>,
 }
 
+impl Witness {
+    fn covers(&self, reports: &[Report<'_>]) -> bool {
+        self.stopping.as_ref().is_none_or(|name| {
+            reports
+                .iter()
+                .any(|r| r.name == name && matches!(r.state, State::Missing | State::DeviceMissing))
+        })
+    }
+}
+
 // A mount stop can be queued behind the units it is about to release.
 // An ordinary service stop, another volume or a start job is insufficient.
 fn stopping_mount(config: &Config, target: &Service, jobs: &str) -> Option<String> {
@@ -118,10 +128,13 @@ fn stopping_mount(config: &Config, target: &Service, jobs: &str) -> Option<Strin
     })
 }
 
-fn lost(reports: &[Report<'_>], name: &str) -> bool {
-    reports
-        .iter()
-        .any(|r| r.name == name && matches!(r.state, State::Missing | State::DeviceMissing))
+fn active_group(target: &Service) -> Result<u64, String> {
+    let stamp = activation(target, true)?;
+    group_state(target, true)?;
+    if activation(target, true)? != stamp {
+        return Err("group activation changed during inspection".into());
+    }
+    Ok(stamp)
 }
 
 #[derive(Default)]
@@ -143,13 +156,7 @@ impl Evidence {
         match storage(target, reports) {
             Storage::Present => {
                 binding(config, target)?;
-                let active = activation(target, true).and_then(|stamp| {
-                    group_state(target, true)?;
-                    if activation(target, true)? != stamp {
-                        return Err("group activation changed during inspection".into());
-                    }
-                    Ok(stamp)
-                });
+                let active = active_group(target);
                 // Until loss is independently verified, a pending job can
                 // preserve a prior witness but can never authorize a start.
                 let mut stopping = None;
@@ -185,14 +192,12 @@ impl Evidence {
                     Storage::Lost => {
                         // Loss raced the systemd queries. Only carry forward
                         // evidence established on a previous healthy poll.
-                        previous = previous
-                            .filter(|p| p.stopping.as_ref().is_none_or(|m| lost(&fresh, m)));
+                        previous = previous.filter(|p| p.covers(&fresh));
                     }
                 }
             }
             Storage::Lost => {
-                previous =
-                    previous.filter(|p| p.stopping.as_ref().is_none_or(|m| lost(reports, m)));
+                previous = previous.filter(|p| p.covers(reports));
             }
             Storage::Unsafe => return Ok(None),
         }
@@ -208,7 +213,7 @@ impl Evidence {
             let fresh = crate::snapshot(config)?;
             if prior.stamp == after
                 && storage(target, &fresh) == Storage::Lost
-                && prior.stopping.as_ref().is_none_or(|m| lost(&fresh, m))
+                && prior.covers(&fresh)
             {
                 return Ok(Some(after));
             }
@@ -263,6 +268,13 @@ mod tests {
         let mut report =
             crate::diagnostics::inspect(&cfg.mounts[0], &entries, |_, _| unreachable!());
         let target = &cfg.services[0];
+        let mut pending = Witness {
+            stamp: 42,
+            stopping: Some("archive".into()),
+        };
+        assert!(pending.covers(std::slice::from_ref(&report)));
+        pending.stopping = Some("different".into());
+        assert!(!pending.covers(std::slice::from_ref(&report)));
         assert!(
             Evidence::default()
                 .observe(&cfg, target, std::slice::from_ref(&report))

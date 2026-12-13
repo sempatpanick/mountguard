@@ -101,14 +101,23 @@ done
 if systemctl start "$legacy"; then exit 1; fi
 test ! -e restored
 # Only share the test mount subtree. Never edit the VM's fstab.
-unshare --mount --propagation unchanged bash -eu -c '
+start_watch() {
+    : >log
+    unshare --mount --propagation unchanged bash -eu -c '
     mount --make-private /
     test "$(findmnt -n -o PROPAGATION -T /etc/fstab)" = private
     test "$(findmnt -n -o PROPAGATION -M pool)" = shared
     mount --bind fstab /etc/fstab
-    exec "$1" -c policy watch --manage-services --recover --interval 1 --state-dir "$PWD/state"
-' bash "$mg" >snapshot 2>log &
-watcher=$!
+    exec "$1" -c "$2" watch --manage-services --recover --interval 1 --state-dir "$PWD/$3"
+    ' bash "$mg" "$1" "$2" >snapshot 2>log &
+    watcher=$!
+    wait_for 'health verified'
+}
+stop_watch() {
+    kill "$watcher"
+    wait "$watcher" || test "$?" = 143
+    watcher=
+}
 wait_for() {
     for _ in {1..200}; do
         if grep -q "$1" log; then return; fi
@@ -117,16 +126,26 @@ wait_for() {
     done
     return 1
 }
-wait_for 'health verified'
+# First prove that this exact failure blocks the default policy.
+sed '/^allow_failed_stops/d' policy >strict
+mkdir -m700 strict-state
+start_watch strict strict-state
+systemctl stop "$unit"
+wait_for 'waiting for systemd group release'
+test "$(systemctl show "$worker" -p ActiveState --value)" = failed
+if mountpoint -q pool/data || grep -q 'observed systemd stop' log; then exit 1; fi
+stop_watch
+echo 'Default policy refused a failed worker'
+mount -o nodev,nosuid,noexec "$loop" pool/data
+systemctl start "$group"
+start_watch policy state
 systemctl stop "$unit"
 wait_for 'observed systemd stop'
 wait_for 'mount command completed'
 wait_for 'target: started'
 "$mg" -c policy health
 sha256sum -c checks
-kill "$watcher"
-wait "$watcher" || test "$?" = 143
-watcher=
+stop_watch
 # Losing the runtime generator restores the original unit on reload.
 rm "$generator"
 systemctl daemon-reload

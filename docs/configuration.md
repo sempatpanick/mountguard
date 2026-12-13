@@ -36,6 +36,10 @@ Put these optional keys before the first TOML table. Both are off by default.
 
 Changing either setting changes the [checkpoint policy](advanced-recovery.md#checkpoint-state-and-pause-for-review). Review any saved incidents before a change. Omitted settings preserve the v0.7 policy representation.
 
+## Systemd group release
+
+In a managed, verified systemd target with `resume_after_loss = true`, the optional `allow_failed_stops` list defaults to empty. Each entry must name a unique `.service` member of that target. The [release checks](migration.md#failed-cleanup) still apply. Socket and mount failures always block release. Enabling an exception changes the saved policy. Omitting it preserves the v0.8 checkpoint representation.
+
 ## JSON
 
 Example from `mountguard check -c config.toml --json` with one missing volume (exit 1).
