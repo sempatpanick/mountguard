@@ -17,6 +17,8 @@ Linux tests read the current process's mount table. Windows tests cover parsing,
 
 For the separate privileged integration test, use a disposable Linux runner with loop devices, util-linux, e2fsprogs and xfsprogs. Run `sudo bash tests/recovery-loop.sh target/release/mountguard ext4`, then repeat with `xfs`. The script uses a private mount namespace, formats a fresh regular file and attaches it to a temporary loop device. The standard Cargo test suite remains unprivileged.
 
+Run the systemd tests only on a disposable VM with systemd and jq. The group and handoff tests exercise real units. `sudo bash tests/systemd-inspector.sh target/release/mountguard --disposable-vm` uses temporary system units, a root-only socket and the packaged recovery capabilities. See the CI workflow for the complete sequence.
+
 For a change to diagnostics, include the expected state, exit code and JSON fields. Cover missing evidence and an ordinary successful lookup. Preserve read-only behavior. Keep experiments with disconnection or damaged filesystems on disposable test systems.
 
 ## Pull requests

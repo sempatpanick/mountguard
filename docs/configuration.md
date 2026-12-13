@@ -25,6 +25,17 @@ Use these example UUIDs only for offline validation.
 
 An optional [recovery policy](recovery.md) belongs in `[mounts.recovery]` directly after its `[[mounts]]` entry. An enabled policy requires a unique UUID and a non-root target. Configuration validation reports the number of enabled policies as `recoverable` when nonzero. It does not check devices, directories or fstab. See [advanced recovery](advanced-recovery.md) for stale cleanup, orphan checks, deadlines, persistent state, groups and application probes.
 
+## Host-wide settings
+
+Put these optional keys before the first TOML table. Both are off by default.
+
+| Key | Default | Effect |
+| --- | --- | --- |
+| `use_inspector` | `false` | Use the [systemd inspector](migration.md#inspect-across-users) for audit and live `wait_for_release` scans. |
+| `conflict_units` | `[]` | Require each listed [competing unit](migration.md#guard-recovery-ownership) to be masked and inactive for control. Use unique, exact service, path or timer names. |
+
+Changing either setting changes the [checkpoint policy](advanced-recovery.md#checkpoint-state-and-pause-for-review). Review any saved incidents before a change. Omitted settings preserve the v0.7 policy representation.
+
 ## JSON
 
 Example from `mountguard check -c config.toml --json` with one missing volume (exit 1).

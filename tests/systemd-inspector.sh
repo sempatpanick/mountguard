@@ -13,7 +13,9 @@ legacy="legacy-$(cat /proc/sys/kernel/random/uuid).service"
 for name in "$socket" "$service" "$legacy"; do
     test ! -e "$units/$name"
     test ! -L "$units/$name"
-    test "$(systemctl show -p LoadState --value "$name" || true)" != loaded
+    # A service template needs an instance when querying the manager.
+    probe=${name/@.service/@preflight.service}
+    test "$(systemctl show -p LoadState --value "$probe")" = not-found
 done
 test ! -e /run/mountguard-inspector.sock
 cleanup() {
@@ -22,7 +24,7 @@ cleanup() {
     systemctl daemon-reload
 }
 trap cleanup EXIT
-trap 'cat "$dir/report" || true; journalctl -u "mountguard-inspector*" --no-pager -n 30' ERR
+trap 'cat "$dir/report" "$dir/watch" 2>/dev/null || true; journalctl -u "mountguard-inspector*" --no-pager -n 30' ERR
 cp "packaging/systemd/$socket" "$units/$socket"
 sed "s|/usr/local/bin/mountguard|$mg|" "packaging/systemd/$service" >"$units/$service"
 printf '[Service]\nExecStart=/usr/bin/true\n' >"$units/$legacy"
@@ -54,6 +56,17 @@ ln -s /dev/null "$units/$legacy"
 systemctl daemon-reload
 audit helper 1
 jq -e '.references.incomplete == 0 and any(.findings[]; .detail | contains("masked and inactive, checked"))' "$dir/report"
+# An authorized controller can get past the inspection gate when clear.
+# A busy host may already have detached references and must then refuse.
+rc=0
+setpriv --bounding-set=-all,+sys_admin,+dac_read_search --no-new-privs \
+    "$mg" -c "$dir/helper" watch --recover --count 1 >"$dir/watch" 2>&1 || rc=$?
+test "$rc" = 1
+if jq -e '.references.detached_total == 0' "$dir/report"; then
+    grep -q 'waiting for expected UUID device' "$dir/watch"
+else
+    grep -q 'detached disk references remain' "$dir/watch"
+fi
 # Never use a report from the wrong namespace or fall back to a partial scan.
 rc=0
 unshare -m --propagation private "$mg" -c "$dir/helper" audit --json >"$dir/report" || rc=$?

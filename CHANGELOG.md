@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.0 — 2026-12-13
+
+- Count all observed process references and put detached references first in the 256-item sample. Sample size alone no longer blocks migration. Incomplete scans and detached references still block it.
+- Report permission failures separately. Added an optional per-request systemd inspector so the recovery controller can check other users' process metadata without gaining tracing privileges.
+- Added an optional list of competing systemd units that must remain masked and inactive during control. Added separate systemd drop-ins for inspection and workload management.
+- Extended disposable filesystem and systemd tests for busy mounts, missing inspection services, namespace mismatches and recovery ownership.
+
 ## 0.7.0 — 2026-12-13
 
 - Added a read-only `audit` command with migration blockers, mount topology, competing unit checks and process references.

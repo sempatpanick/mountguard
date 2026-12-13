@@ -104,6 +104,8 @@ The example uses a synthetic UUID. Exit 1 is expected if the target is missing. 
 
 Run `sudo mountguard -c proposed.toml audit --json` before changing recovery owners. Exit 1 indicates blockers. Exit 0 still requires review. The [migration guide](docs/migration.md) covers shared mount propagation, detached working directories and existing systemd groups. The [sample configuration](examples/migration.toml) keeps teardown with the host.
 
+On busy hosts, check the full reference counts and permission errors alongside the sample. The optional [process inspector](docs/migration.md#inspect-across-users) runs separately from the recovery controller. Use [conflict checks](docs/migration.md#guard-recovery-ownership) to prevent control while a declared legacy systemd unit can still run.
+
 ## Recover workloads
 
 Use [advanced recovery](docs/advanced-recovery.md) to persist retry limits, set a manual intervention deadline, check for Docker leftovers, or manage a dedicated systemd target. The [example policy](examples/workloads.toml) uses a generic archive volume. Confirm the application separately with `mountguard health`.

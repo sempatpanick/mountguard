@@ -123,13 +123,7 @@ pub fn run(config: &Config, conflicts: &[String], json: bool) -> Result<u8, Stri
                 unit,
             ],
         )?;
-        if !output.lines().any(|l| l == "LoadState=loaded") {
-            add(
-                "review",
-                unit,
-                "unit not loaded, verify recovery ownership independently",
-            )
-        } else if !output.lines().any(|l| l == "ActiveState=inactive")
+        if !output.lines().any(|l| l == "ActiveState=inactive")
             || output
                 .lines()
                 .any(|l| l.starts_with("UnitFileState=enabled"))
@@ -138,6 +132,12 @@ pub fn run(config: &Config, conflicts: &[String], json: bool) -> Result<u8, Stri
                 "blocker",
                 unit,
                 "competing unit is active, enabled or not safely inactive",
+            )
+        } else if !output.lines().any(|l| l == "LoadState=loaded") {
+            add(
+                "review",
+                unit,
+                "unit not loaded, verify recovery ownership independently",
             )
         } else {
             add(

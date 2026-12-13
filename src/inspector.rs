@@ -109,7 +109,17 @@ pub fn scan<'a>(
     stream.shutdown(Shutdown::Write)?;
     let bytes = read_message(stream)?;
     let result: Result<Scan, String> = serde_json::from_slice(&bytes)?;
-    result.map_err(io::Error::other)
+    let scan = result.map_err(io::Error::other)?;
+    if scan.permission_denied > scan.incomplete
+        || scan.detached_total > scan.total
+        || scan.items.len() != scan.total.min(references::SAMPLE_LIMIT)
+        || scan.truncated != (scan.total > scan.items.len())
+        || scan.items.iter().filter(|r| r.detached).count()
+            != scan.detached_total.min(scan.items.len())
+    {
+        return Err(io::Error::other("inconsistent inspector response"));
+    }
+    Ok(scan)
 }
 
 #[cfg(test)]

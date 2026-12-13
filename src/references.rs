@@ -12,7 +12,7 @@ pub struct Reference {
     pub detached: bool,
 }
 
-const SAMPLE_LIMIT: usize = 256;
+pub const SAMPLE_LIMIT: usize = 256;
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Scan {

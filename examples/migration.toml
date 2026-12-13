@@ -1,4 +1,8 @@
 # Example only. This group must already exist in the system manager.
+# Optional host-wide settings go before the first table. Read docs/migration.md.
+# use_inspector = true
+# conflict_units = ["archive-reconcile.timer", "archive-recover.service"]
+
 [[mounts]]
 name = "archive"
 path = "/mnt/archive"
