@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-latest]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, ubuntu-26.04-arm, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -41,12 +41,13 @@ jobs:
       - name: Verify ordered loss and trial rollback on disposable ext4 storage
         if: runner.os == 'Linux'
         run: |
+          systemctl --version
           sudo bash tests/trial-noexec.sh target/release/mountguard
           args=()
           if [[ "$(uname -m)" == x86_64 ]]; then args+=(--docker); fi
           sudo bash tests/systemd-trial.sh target/release/mountguard --disposable-vm "${args[@]}"
       - name: Verify a dedicated systemd group on the disposable runner
-        if: matrix.os == 'ubuntu-24.04'
+        if: matrix.os == 'ubuntu-24.04' || matrix.os == 'ubuntu-26.04-arm'
         run: |
           sudo bash tests/systemd-group.sh target/release/mountguard --disposable-vm
           sudo bash tests/systemd-handoff.sh target/release/mountguard --disposable-vm
