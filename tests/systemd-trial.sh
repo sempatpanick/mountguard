@@ -35,10 +35,11 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'cat log snapshot 2>/dev/null || true; systemctl show "$worker" --all -p Id -p ActiveState -p Result -p SubState -p ExecMainCode -p ExecMainStatus -p ControlGroup -p MainPID -p ControlPID -p Job -p ActiveEnterTimestampMonotonic -p ActiveExitTimestampMonotonic; systemctl show "$group" -p ActiveState -p ActiveEnterTimestampMonotonic; systemctl show "$legacy" -p LoadState' ERR
-mkdir -p pool/data
+mkdir pool
 mkdir -m700 state
-mount --bind pool pool
+mount -t tmpfs -o mode=0755,size=4M tmpfs pool
 mount --make-shared pool
+mkdir pool/data
 truncate -s 64M image
 mkfs.ext4 -q -U "$uuid" image
 loop=$(losetup --find --show "$dir/image")
@@ -79,6 +80,8 @@ allow_failed_stops = ["$worker"]
 CONFIG
 systemctl daemon-reload
 systemctl start "$pin"
+findmnt -R "$dir/pool"
+"$mg" -c policy doctor
 "$mg" -c policy health
 refused() {
     local rc=0

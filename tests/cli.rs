@@ -23,6 +23,35 @@ fn init_prints_the_documented_example() {
 }
 
 #[test]
+fn trial_generator_requires_an_explicit_nonempty_list() {
+    run(&["trial-generator", "-c", SAMPLE], 2);
+    let path = std::env::temp_dir().join(format!("mg-trial-{}.toml", std::process::id()));
+    let args = ["trial-generator", "-c", path.to_str().unwrap()];
+    let policy = |units: &str| {
+        format!(
+            "conflict_units = [{units}]\n{}",
+            include_str!("fixtures/missing.toml")
+        )
+    };
+    let mut file = std::fs::File::create_new(&path).unwrap();
+    use std::io::Write;
+    file.write_all(policy("'old.timer','old.service'").as_bytes())
+        .unwrap();
+    drop(file);
+    let output = String::from_utf8(run(&args, 0).stdout).unwrap();
+    assert!(output.starts_with("#!/bin/sh\n"));
+    assert!(output.contains("/run/systemd/system-generators/mountguard-trial"));
+    assert_eq!(output.matches("ln -s /dev/null").count(), 2);
+    for unit in ["old.timer", "old.service"] {
+        assert!(output.contains(&format!("\"$2/{unit}\"")));
+    }
+    run(&[args[0], args[1], args[2], "--json"], 2);
+    std::fs::write(&path, policy("'$(cmd).service'")).unwrap();
+    assert!(run(&args, 2).stdout.is_empty());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn migration_policy_and_audit_arguments() {
     let policy = "examples/migration.toml";
     let out = run(&["config", "validate", "-c", policy, "--json"], 0);
