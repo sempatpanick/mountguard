@@ -25,7 +25,16 @@ done
 loop=
 watcher=
 holder=
+container=
+image_id=
+release_container() {
+    timeout 20 docker stop --timeout -1 "$container"
+    docker rm "$container"
+    container=
+}
 cleanup() {
+    if test -n "$container"; then release_container || true; fi
+    if test -n "$image_id"; then docker image rm "$image_id" || true; fi
     if test -n "$holder"; then kill "$holder" 2>/dev/null || true; fi
     if test -n "$watcher"; then
         kill "$watcher" 2>/dev/null || true
@@ -166,6 +175,20 @@ unshare --mount --propagation private sh -ec 'touch holding; exec sleep 120' &
 holder=$!
 for i in {1..50}; do test ! -f holding || break; sleep 0.1; done
 test -f holding
+if test "${3:-}" = --docker; then
+    # Build an offline fixture containing just the local sleep executable
+    # and its loader. The only bind source is the disposable ext4 volume.
+    mkdir rootfs
+    mapfile -t libs < <(ldd /usr/bin/sleep | awk '/=> \// {print $3} $1 ~ /^\// {print $1}')
+    cp -L --parents /usr/bin/sleep "${libs[@]}" rootfs
+    image_id=$(tar -C rootfs -cf - . | docker import -)
+    container=$(docker run -d --init --network none --read-only \
+        --mount "type=bind,src=$dir/pool/data,dst=/data,readonly" \
+        --workdir /data "$image_id" /usr/bin/sleep 120)
+    test "$(docker inspect -f '{{.State.Running}}' "$container")" = true
+    sed -i '/^check_namespaces/a check_orphans = true' policy
+    "$mg" -c policy orphans --json | jq -e '.suspected_orphans == []'
+fi
 start_watch policy state
 systemctl stop "$unit"
 wait_for 'observed systemd stop'
@@ -175,6 +198,23 @@ if mountpoint -q pool/data; then exit 1; fi
 kill "$holder"
 wait "$holder" || test "$?" = 143
 holder=
+if test -n "$container"; then
+    # The private sleep above has now exited. Prove Docker by itself
+    # holds the old device, then let the container exit gracefully.
+    sleep 2
+    test "$(docker inspect -f '{{.State.Running}}' "$container")" = true
+    if mountpoint -q pool/data; then exit 1; fi
+    dev=$(lsblk -dn -o MAJ:MIN "$loop" | xargs)
+    pid=$(docker inspect -f '{{.State.Pid}}' "$container")
+    grep -q " $dev " "/proc/$pid/mountinfo"
+    jq -nc --arg version "$("$mg" --version | cut -d' ' -f2)" \
+        --arg device "$dev" --argjson mount "$(stat -Lc %i /proc/self/ns/mnt)" \
+        --argjson pid "$(stat -Lc %i /proc/self/ns/pid)" \
+        '{version:$version,devices:[$device],mount_ns:$mount,pid_ns:$pid,check_namespaces:true}' \
+        | "$mg" inspect-references | jq -e '.Ok.peer_mount_processes > 0 and .Ok.peer_references > 0'
+    release_container
+    echo 'Docker held the private bind until graceful stop'
+fi
 wait_for 'mount command completed'
 wait_for 'target: started'
 test -f pool/data/resumed

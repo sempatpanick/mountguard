@@ -42,7 +42,9 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo bash tests/trial-noexec.sh target/release/mountguard
-          sudo bash tests/systemd-trial.sh target/release/mountguard --disposable-vm
+          args=()
+          if [[ "$(uname -m)" == x86_64 ]]; then args+=(--docker); fi
+          sudo bash tests/systemd-trial.sh target/release/mountguard --disposable-vm "${args[@]}"
       - name: Verify a dedicated systemd group on the disposable runner
         if: matrix.os == 'ubuntu-24.04'
         run: |

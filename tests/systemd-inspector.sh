@@ -57,7 +57,7 @@ audit() {
         "$mg" -c "$dir/$1" audit --json >"$dir/report" || rc=$?
     test "$rc" = "$2"
 }
-printf '[mounts.recovery]\nenabled = true\nwait_for_release = true\nescalate_after_secs = 60\n' >>"$dir/helper"
+printf '[mounts.recovery]\nenabled = true\nwait_for_release = true\ncheck_namespaces = true\nescalate_after_secs = 60\n' >>"$dir/helper"
 rc=0
 "$mg" -c "$dir/helper" watch --recover --count 1 >"$dir/report" 2>&1 || rc=$?
 test "$rc" = 2
@@ -65,7 +65,7 @@ grep -q 'refusing control' "$dir/report"
 audit direct 1
 jq -e '.references.permission_denied > 0' "$dir/report"
 audit helper 1
-jq -e '.references.incomplete == 0 and any(.findings[]; .detail | contains("must be masked"))' "$dir/report"
+jq -e '.references.namespaces_checked and .references.incomplete == 0 and any(.findings[]; .detail | contains("must be masked"))' "$dir/report"
 rm "$units/$legacy"
 ln -s /dev/null "$units/$legacy"
 systemctl daemon-reload
