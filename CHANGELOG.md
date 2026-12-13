@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0 — 2026-12-13
+
+- Added optional Discord alerts for startup, mount failures, inspection gaps and recovery with observed downtime.
+- Recorded per-mount state transitions in rotating JSON Lines files. The packaged systemd service keeps history on the host and starts with Discord disabled.
+- Added a private webhook setup command for the packaged service. Existing TOML files continue to work.
+
 ## 0.2.0 — 2026-12-13
 
 - Added foreground monitoring with `watch`, configurable polling and newline-delimited JSON output.

@@ -1,0 +1,55 @@
+#!/bin/bash
+# Enable the packaged systemd service's Discord integration without placing
+# the webhook in TOML, the command line, shell history or the unit file.
+set -euo pipefail
+umask 077
+if (( EUID != 0 )); then
+    echo "Run this command as root." >&2
+    exit 1
+fi
+
+secret=/etc/mountguard/discord.webhook
+dir=/etc/systemd/system/mountguard.service.d
+dropin=$dir/50-mountguard-discord.conf
+case "${1:-}" in
+    enable)
+        test -x /usr/bin/curl || { echo "Install curl and CA certificates first." >&2; exit 1; }
+        IFS= read -r -s -p 'Discord webhook URL (hidden): ' url
+        echo
+        if [[ ! $url =~ ^https://discord\.com/api/webhooks/[0-9]+/[A-Za-z0-9_.-]+$ || $url == */. || $url == */.. ]]; then
+            echo "Invalid Discord text channel webhook URL." >&2
+            exit 1
+        fi
+        tmp=$(mktemp /etc/mountguard/.discord.XXXXXXXX)
+        trap 'rm -f -- "$tmp"' EXIT
+        printf '%s\n' "$url" > "$tmp"
+        unset url
+        chgrp mountguard "$tmp"
+        chmod 0640 "$tmp"
+        mv -T "$tmp" "$secret"
+        trap - EXIT
+        mkdir -p "$dir"
+        cat > "$dropin" <<EOF
+[Service]
+Environment=MOUNTGUARD_DISCORD_WEBHOOK_FILE=$secret
+RestrictAddressFamilies=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+EOF
+        chmod 0644 "$dropin"
+        ;;
+    disable)
+        rm -f -- "$dropin" "$secret"
+        ;;
+    *)
+        echo "Usage: mountguard-discord enable|disable" >&2
+        exit 2
+        ;;
+esac
+systemctl daemon-reload
+systemctl restart mountguard.service
+systemctl is-active --quiet mountguard.service
+if [[ $1 == enable ]]; then
+    echo 'Check Discord for the startup message. For errors, run journalctl -u mountguard -n 20.'
+else
+    echo 'Discord disabled. MountGuard continues monitoring.'
+fi

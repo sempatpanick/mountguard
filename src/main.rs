@@ -1,6 +1,10 @@
 mod config;
 #[cfg(any(target_os = "linux", test))]
 mod diagnostics;
+#[cfg(any(target_os = "linux", test))]
+mod discord;
+#[cfg(any(target_os = "linux", test))]
+mod events;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(any(target_os = "linux", test))]
@@ -54,6 +58,12 @@ enum Command {
         /// Stop after this many inspections, including unchanged results
         #[arg(long)]
         count: Option<NonZeroU32>,
+        /// Append transitions to events.jsonl in this existing directory
+        #[arg(long)]
+        history_dir: Option<PathBuf>,
+        /// Read the Discord webhook from a private file and send alerts
+        #[arg(long, env = "MOUNTGUARD_DISCORD_WEBHOOK_FILE")]
+        discord_webhook_file: Option<PathBuf>,
     },
 }
 
@@ -126,13 +136,22 @@ fn snapshot(config: &Config) -> Result<Vec<diagnostics::Report<'_>>, String> {
 #[cfg(target_os = "linux")]
 fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
     use std::io::{self, Write};
-    if let Command::Watch { interval, count } = cli.command {
+    if let Command::Watch {
+        interval,
+        count,
+        history_dir,
+        discord_webhook_file,
+    } = &cli.command
+    {
+        let mut events =
+            events::Monitor::new(history_dir.as_deref(), discord_webhook_file.as_deref());
         let mut changes = linux::Changes::new();
         return watch::poll(
-            count,
+            *count,
             || snapshot(config),
             || changes.wait(std::time::Duration::from_secs(interval.get().into())),
             |event| {
+                events.observe(event);
                 match event {
                     Ok(reports) => print_reports(cli, reports),
                     Err(error) if cli.json => println!("{}", json!({"error":error})),

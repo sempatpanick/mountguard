@@ -68,6 +68,17 @@ Stop with Ctrl+C or add `--count 3` to exit after three checks, including unchan
 
 To start at boot and log changes to the system journal, follow the [systemd installation guide](docs/systemd.md). The service runs under a dedicated unprivileged account and continues monitoring when storage disappears.
 
+## Discord alerts and local history
+
+The packaged service records mount transitions in `/var/lib/mountguard/events.jsonl`. Discord is off by default. After installing the [systemd service and helper](docs/systemd.md#discord-alerts), run the following on the host.
+
+```sh
+sudo /usr/local/sbin/mountguard-discord enable
+sudo tail -n 20 /var/lib/mountguard/events.jsonl
+```
+
+Paste the webhook URL at the hidden prompt. MountGuard sends a startup message, alerts on mount problems and reports observed downtime on recovery. It never tags users or roles. See [delivery and history details](docs/configuration.md#watch-events) for foreground use and limits.
+
 ## Development
 
 See the [configuration reference](docs/configuration.md), [architecture](docs/architecture.md), [contributing guide](CONTRIBUTING.md) and [security policy](SECURITY.md).

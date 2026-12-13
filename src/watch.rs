@@ -1,7 +1,7 @@
 use crate::diagnostics::{Report, State};
 use std::num::NonZeroU32;
 
-type Sample<'a> = Result<Vec<Report<'a>>, String>;
+pub type Sample<'a> = Result<Vec<Report<'a>>, String>;
 
 pub fn exit_code(reports: &[Report<'_>]) -> u8 {
     u8::from(reports.iter().any(|r| r.state != State::Matched))

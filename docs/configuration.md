@@ -59,3 +59,23 @@ Reports preserve configuration order. Branch on `state` and the exit code. The h
 | `unknown` | Identity or mount visibility cannot be established | Review the detail, namespace, permissions and UUID link |
 
 With `--json`, configuration and runtime errors produce an `error` string on stdout and exit 2. Argument parsing errors use standard CLI diagnostics on stderr. Never treat empty stdout alone as success.
+
+## Watch events
+
+For foreground monitoring, pass either or both options to `watch`. The packaged service configures history automatically.
+
+- `--history-dir DIR` appends one JSON object per line to `events.jsonl` in an existing private directory. Use one writer per directory. Keep it on the root disk, outside the volume being monitored. Before a write would exceed 1 MiB, the current file replaces `events.jsonl.1`. The next entry starts a new file.
+- `--discord-webhook-file FILE` or `MOUNTGUARD_DISCORD_WEBHOOK_FILE` selects a private file containing only a text channel webhook URL of the form `https://discord.com/api/webhooks/ID/TOKEN`. Supply a file path, never the URL itself, on the command line. Restart the watcher after replacing the file. Use [the helper](systemd.md#discord-alerts) for systemd.
+
+History starts with `started` and the initial state of each mount. Later entries record mount state changes, `inspection_failed` and `inspection_resumed`. Timestamps use Unix seconds. For example, a device can return after 45 seconds.
+
+```jsonl
+{"timestamp":1797100000,"event":"mount","name":"external-ssd","path":"/srv","state":"device_missing"}
+{"timestamp":1797100045,"event":"mount","name":"external-ssd","path":"/srv","state":"matched","downtime_seconds":45}
+```
+
+Downtime measures elapsed time from the first observed non-matching state to a verified match. It includes inspection gaps and time spent in other non-matching states. Restarting the watcher resets timing and duplicate suppression. Inspection resumption alone never means a mount recovered.
+
+Discord receives startup and inspection events, initial problems, subsequent state changes and recoveries. Healthy initial mounts stay quiet. Messages include the mount name and path where relevant. No filesystem UUIDs or raw diagnostics are included. Use a channel whose members may see these paths.
+
+Delivery requires `/usr/bin/curl` with HTTPS support and system CA certificates. The worker requests [Discord confirmation](https://docs.discord.com/developers/resources/webhook#execute-webhook) and allows up to two retries for transient failures. A timeout after delivery can result in duplicates. Up to 64 messages can wait in memory. A full queue drops new alerts. Bounded watches drain the queue on normal exit. Shutdown may lose pending alerts. History is independent of delivery and never replayed. History errors, invalid webhooks and delivery errors go to stderr without changing diagnostic exit codes or the JSON snapshot format.

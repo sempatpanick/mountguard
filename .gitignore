@@ -1,2 +1,5 @@
 /target/
 /config.toml
+*.webhook
+events.jsonl
+events.jsonl.1

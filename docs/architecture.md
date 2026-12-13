@@ -1,6 +1,6 @@
 # How a check works
 
-MountGuard performs one inspection per diagnostic command or repeats it in the foreground with `watch`. It keeps no persistent state and requires no daemon or Docker socket.
+MountGuard performs one inspection per diagnostic command or repeats it in the foreground with `watch`. It requires no daemon or Docker socket. Only `watch` can write optional event history or send Discord alerts.
 
 1. `config.rs` validates the entire file before the first diagnostic read. It treats Linux paths as strings so offline validation also works on Windows.
 2. `linux.rs` reads `/proc/self/mountinfo` in the current mount namespace. `mountinfo.rs` parses the mount and parent IDs, device numbers, root, mount point, filesystem type and both sets of options. Decoding path escapes as bytes avoids lossy string comparisons.
@@ -12,6 +12,10 @@ MountGuard performs one inspection per diagnostic command or repeats it in the f
 `watch` retains the previous inspection result in memory. It compares complete reports, including device numbers and flags, so a device change is visible even if the state still matches. Snapshot errors are events and polling continues. Configuration errors stop the process before polling begins.
 
 Before inspecting, the monitor opens a separate descriptor for mount table notifications and registers an inotify watch on `/dev/disk/by-uuid`. Linux mount changes and udev link changes wake the monitor early. A delay of up to 200 ms combines bursts before the next inspection. The monitor discards queued events, reopens the watches and checks current metadata. Events never determine identity. The interval timer covers lost events and unavailable watches, including a missing UUID directory.
+
+`events.rs` tracks each mount by its unique configuration name. A changed device number still appears in stdout, but only state transitions create history entries and alerts. A failed inspection opens a separate gap and preserves each mount's last known state. An incident ends only on a verified match. Durations use a monotonic clock within the current process.
+
+`discord.rs` queues messages for a single worker, preserving order without making inspection wait on HTTPS. The worker passes a validated Discord URL and JSON to curl over stdin. It discards the response body and reports only transport failures or numeric HTTP status. [Delivery limits](configuration.md#watch-events) apply.
 
 ## Limits
 
