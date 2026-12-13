@@ -22,6 +22,8 @@ JSON includes `result`, `findings`, `mounts` and `references`. Findings distingu
 
 ### Working directories and open files
 
+If the reference scan fails, the audit still reports the preceding findings and exits 2. JSON includes `error`, `result: "blocked"` and `references: null`. Treat the scan as unavailable. Never substitute zero counts. Other failures such as unreadable mount tables may return only an error.
+
 MountGuard uses [Linux statx mount IDs](https://man7.org/linux/man-pages/man2/statx.2.html) and device numbers to check working directories, process roots, executables and open descriptors in its own mount namespace. It records PIDs and reference types without reading file contents or printing command lines. Linux 5.8 or newer with mount ID support is recommended.
 
 - A reference to a configured disk can be routine while applications are running. Plan a graceful stop and verify release.
@@ -42,6 +44,8 @@ The JSON `references` object includes the following counts.
 The audit allows routine use of a healthy mount. During recovery, even one observed reference to the old disk or a detached disk prevents release. Compare counts only across scans of similar workloads.
 
 ## Inspect across users
+
+Use the same MountGuard release for the controller and inspector. Recent helpers distinguish version mismatches from PID or mount namespace mismatches. Older helpers can report a combined error. Check the actual executable named in the inspector template and the controller's `--version`, then compare both namespaces. The controller never falls back to a partial local scan when a requested helper fails.
 
 Linux applies [access checks](https://man7.org/linux/man-pages/man5/proc_pid_fd.5.html) to other users' process metadata. An unrestricted shell audit can succeed while the controller's own scan fails. To reproduce the packaged recovery capability limits on a disposable Linux host, run the following with a proposed policy. This reproduces the capabilities and no-new-privileges setting only.
 
@@ -81,20 +85,36 @@ Live recovery and service control check this list each inspection and again befo
 
 For a supervised trial with an existing systemd owner, preserve its persistent unit files, startup links and device rules. First verify that **every** old trigger goes through a declared conflict unit. A direct script invocation bypasses masking. Keep the trial controller, its configuration and any trial-only inspector or reference units volatile. Check that no persistent service starts this controller at boot. Use a system with a fresh `/run` each boot and test its fallback on disposable storage.
 
-1. List the exact competing units in `conflict_units`. Include both the trigger and the service it invokes. Validate the candidate, capture the baseline and inspect every audit finding. Prepare the generator in a trusted private directory on independent storage.
+### Check placement first
 
-   ```sh
-   mountguard -c proposed.toml trial-generator > mountguard-trial
-   sh -n mountguard-trial
-   cat mountguard-trial
-   ```
+Declare the exact trigger and service names in `conflict_units`. Check the host before changing any units. These commands inspect the host or print a script. They do not register it or change ownership.
 
-2. The command prints a script and makes no system changes. Review every name. Require a healthy disk, an independent backup, console access and an approved rollback window. Keep the new controller stopped. Stop the old timer or path trigger, drain outstanding recovery jobs and exclude concurrent changes. Do not disable boot links.
-3. Check that the destination is unused, including symlinks. Install the reviewed generator as root, mode 0755, at **exactly** `/run/systemd/system-generators/mountguard-trial` under a trusted directory. Reload the system manager. The [generator](https://man7.org/linux/man-pages/man7/systemd.generator.7.html) emits early masks so they precede definitions under `/etc/systemd/system` in the [unit search path](https://man7.org/linux/man-pages/man5/systemd.unit.5.html). The generator runs again at each daemon reload. Keep it in place throughout the trial. Regenerate it if the reviewed list changes.
-4. Verify each exact unit is masked **and** inactive, check pending jobs again and repeat the audit. If there is any unexpected finding or the generator failed, roll back. Start the separate runtime controller only after all checks pass. Confirm the same mount ID, active workloads and application health. Keep the operator present. A device event directed at a masked service can fail during the trial.
-5. **Roll back** by stopping the trial controller, confirming its process and jobs have exited, and withdrawing its runtime unit. Check the disk before exposing the original owner. Remove only the reviewed trial generator and reload the manager. Verify original unit paths, hashes and boot links. Restore the previously active triggers, check their next runs and confirm the candidate audit again reports the old owner. If storage is unsafe, keep control suspended and investigate from the console.
+```sh
+sudo mountguard -c proposed.toml trial-generator --check --json
+sudo mountguard -c proposed.toml audit --json
+mountguard -c proposed.toml trial-generator
+```
 
-After a reboot the runtime generator, masks and runtime controller disappear together. The host's original startup policy decides what runs. This cannot revive a disabled owner, guarantee a late disk will mount or repair a faulty boot policy. A controller crash without reboot leaves the masks in place and requires operator action.
+The placement check runs automatically in `audit` when the policy declares conflict units. It checks the nearest existing parent for directories yet to be created. It inspects [filesystem flags](https://man7.org/linux/man-pages/man3/statvfs.3.html), ownership, permissions and dependencies, and compares an existing generator with the exact output for the policy. An incompatible placement is an audit blocker. The standalone check exits 2 on failure. A successful placement check alone cannot prove that the system manager will execute a generator or that the masks took effect.
+
+| Field | Meaning |
+| --- | --- |
+| `runtime_noexec` | Execution is prohibited at the runtime entry's parent when true. Keep that restriction. |
+| `entry` | Only `/run/systemd/system-generators/mountguard-trial` may register the script for this boot. |
+| `executable` | Where the reviewed script belongs. If this differs from the entry, use a runtime symbolic link. |
+| `staged` | The selected executable exists and matched the reviewed policy. |
+| `registered` | The runtime entry exists and passed the file checks. Verify manager state after reloading. |
+
+### Supervised switch and rollback
+
+1. Require console access, a verified independent backup and a healthy workload baseline. Inspect every audit finding. Confirm a fresh volatile `/run` on boot and ordinary systemd generator search paths. Verify there are no alternate callers of the old recovery script. Record startup links and trigger state. Keep the new controller stopped.
+2. Save the generated script in a trusted private directory, review every unit and run `sh -n` on it. Never install an older script or overwrite an unknown file or link. Use root-owned, protected paths on storage independent of the monitored volume.
+3. For **linked mode**, prepare `/var/lib/mountguard-trial` as root, mode 0700. Install the reviewed script at `/var/lib/mountguard-trial/generator` as root, mode 0700. Its filesystem must allow execution. Run the check again. Expect `staged=true` and `registered=false` on a fresh noexec host. If both locations prohibit execution, stop. Never weaken the host's mount options.
+4. In the maintenance window stop the old timer or path trigger, drain jobs, exclude concurrent changes and leave boot links intact. Verify the runtime entry is unused, including dangling symlinks. In linked mode register the script with an absolute symlink from the entry to the executable. In **direct mode** install the reviewed root-owned script at the entry itself, mode 0755. Only use the trusted runtime directory. Never put the script or link in a persistent generator search path.
+5. Repeat the placement check, require `staged=true` and `registered=true`, then reload systemd. The [generator](https://man7.org/linux/man-pages/man7/systemd.generator.7.html) emits early masks ahead of local definitions in the [unit search path](https://man7.org/linux/man-pages/man5/systemd.unit.5.html). Verify every competitor is masked and inactive, recheck jobs and perform a restricted audit. Roll back on any failure. Only then start the separate runtime controller. Confirm a single owner, unchanged mount and worker identities and application health. Keep the link and executable intact across daemon reloads.
+6. **Roll back** by stopping the controller and checking that all its processes and jobs exited. Withdraw its runtime unit. If storage is unsafe, keep recovery suspended and investigate from the console. Otherwise remove only the verified runtime entry and reload systemd. Confirm the original files, links and unit paths, restore previously active triggers and verify their next runs. Expect the original ownership blockers again. In linked mode remove the matching backing file only after confirming rollback.
+
+After reboot the runtime entry, generated masks and runtime controller disappear together. A backing script outside the generator search path remains inert. The original boot policy must handle startup and late devices. A controller crash without reboot leaves runtime masks in effect and requires operator intervention. For an upgrade, finish the old trial first, review the new policy and regenerate the script.
 
 ## Shared mounts and host-owned teardown
 

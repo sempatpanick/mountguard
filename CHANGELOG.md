@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.10.0 — 2026-12-14
+
+- Support supervised handoffs on hosts with a non-executable `/run`. A volatile systemd generator link points to a reviewed executable on separate storage. Removing the link and reloading restores the original definitions.
+- Add read-only `trial-generator --check` and include placement checks in audits with configured conflict units. Reject unsafe paths, incompatible mount flags, broken links and scripts that differ from the proposed policy.
+- Distinguish inspector version mismatches from namespace mismatches. A failed reference scan retains earlier audit findings, returns exit 2 and reports unavailable counts as JSON `null`.
+- Exercise generator placement, rollback, tampering and inspection failures on disposable Linux runners. Upgrade both the controller and inspector together and regenerate any trial script.
+
 ## 0.9.0 — 2026-12-14
 
 - Preserve an observed active systemd group through ordered teardown when the exact required mount has a pending stop job. A restart still requires verified loss, release, matching activation and healthy storage.

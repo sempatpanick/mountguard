@@ -31,6 +31,21 @@ printf '[Service]\nExecStart=/usr/bin/true\n' >"$units/$legacy"
 systemctl daemon-reload
 systemctl start "$socket"
 test "$(stat -c '%a:%u' /run/mountguard-inspector.sock)" = 600:0
+# A different release in the same namespaces must get a version-specific
+# failure before any scan. Use the actual socket and sandboxed helper.
+python3 - "$("$mg" --version | cut -d' ' -f2)" <<'PY'
+import json, os, socket, sys
+req = dict(version="0.0.0", devices=[], mount_ns=os.stat("/proc/self/ns/mnt").st_ino,
+           pid_ns=os.stat("/proc/self/ns/pid").st_ino)
+with socket.socket(socket.AF_UNIX) as sock:
+    sock.settimeout(20)
+    sock.connect("/run/mountguard-inspector.sock")
+    sock.sendall(json.dumps(req).encode())
+    sock.shutdown(socket.SHUT_WR)
+    error = json.load(sock.makefile())["Err"]
+    assert "version mismatch" in error and sys.argv[1] in error, error
+    print(error)
+PY
 printf 'conflict_units = ["%s"]\n' "$legacy" >"$dir/direct"
 cat tests/fixtures/missing.toml >>"$dir/direct"
 { echo 'use_inspector = true'; cat "$dir/direct"; } >"$dir/helper"

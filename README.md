@@ -48,12 +48,12 @@ Configuration validation works on Windows too. Live diagnostics require Linux wi
 | `doctor` | Show expected identity and observed flags and device number |
 | `discover` | List Docker and systemd dependencies for each configured mount |
 | `audit` | Check migration readiness, active mount topology and stale process references |
-| `trial-generator` | Print a systemd generator for a supervised, single-boot handoff |
+| `trial-generator` | Print a single-boot systemd generator. Use `--check` on Linux to inspect placement without installing it |
 | `orphans` | Report suspected Docker and containerd leftovers on the host |
 | `health` | Check configured applications and their required storage |
 | `watch` | Print the first snapshot and subsequent changes |
 
-Use `-c FILE` or `--config FILE` to override `/etc/mountguard/config.toml`. Add `--json` to any command except `init` and `trial-generator`.
+Use `-c FILE` or `--config FILE` to override `/etc/mountguard/config.toml`. JSON is available for diagnostics and `trial-generator --check`. Omit `--json` when printing TOML or a generator script.
 
 | Exit | Meaning |
 | --- | --- |
@@ -104,6 +104,8 @@ The example uses a synthetic UUID. Exit 1 is expected if the target is missing. 
 ## Check migration readiness
 
 For a [temporary handoff](docs/migration.md#single-boot-trial), keep the original boot configuration intact. A reviewed generator can mask only the listed competitors for this boot. The [group restart policy](docs/migration.md#resume-a-group-stopped-during-storage-loss) handles ordered systemd stops. Failed members still block release by default.
+
+With `conflict_units` configured, `audit` also checks where the trial generator could run. Use `sudo mountguard -c proposed.toml trial-generator --check --json` to inspect that choice separately. On hosts with `noexec` on `/run`, the runtime entry can link to a protected executable on independent storage. Keep the mount flags unchanged.
 
 Run `sudo mountguard -c proposed.toml audit --json` before changing recovery owners. Exit 1 indicates blockers. Exit 0 still requires review. The [migration guide](docs/migration.md) covers shared mount propagation, detached working directories and existing systemd groups. The [sample configuration](examples/migration.toml) keeps teardown with the host.
 

@@ -3,6 +3,7 @@
 set -euo pipefail
 test "$(id -u)" = 0
 mg=$(realpath "$1")
+cd "$(dirname "$0")/.."
 exec unshare --mount --propagation private bash -seu -- "$mg" <<'TEST'
 set -o pipefail
 mg=$1
