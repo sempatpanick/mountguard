@@ -52,13 +52,18 @@ fn parse_line(line: &[u8]) -> Option<Entry> {
     );
     let root = fields.next()?;
     let path = decode(fields.next()?)?;
-    if !root.starts_with(b"/") || !path.starts_with(b"/") {
+    if root.is_empty() || !path.starts_with(b"/") {
         return None;
     }
     let mount_ro = read_only(fields.next()?)?;
     // Optional fields, including propagation tags, precede the separator.
     fields.find(|&field| field == b"-")?;
     let filesystem = str::from_utf8(fields.next()?).ok()?.to_owned();
+    // Docker's nsfs mounts can have symbolic roots like net:[4026531840].
+    // Keep their mount points in the tree without treating them as full roots.
+    if !root.starts_with(b"/") && filesystem != "nsfs" {
+        return None;
+    }
     let _source = fields.next()?;
     let super_ro = read_only(fields.next()?)?;
     Some(Entry {
@@ -141,6 +146,23 @@ mod tests {
         assert!(lookup(&data, "/srv/data").is_err());
         data.push(parse_line(b"22 2 8:3 / /srv rw - ext4 none rw").unwrap());
         assert!(lookup(&data, "/srv").is_err());
+    }
+
+    #[test]
+    fn namespace_mounts_do_not_invalidate_unrelated_storage() {
+        let mut table = SAMPLE.to_vec();
+        table.extend_from_slice(
+            b"\n6 1 0:4 net:[12345] /run/docker/netns/default rw shared:10 - nsfs nsfs rw\n",
+        );
+        let entries = parse(&table).unwrap();
+        let namespace = lookup(&entries, "/run/docker/netns/default")
+            .unwrap()
+            .unwrap();
+        assert_eq!(namespace.filesystem, "nsfs");
+        assert!(!namespace.full_root);
+        assert_eq!(lookup(&entries, "/srv").unwrap().unwrap().device, "8:2");
+        assert!(parse(b"1 2 8:0 invalid / rw - ext4 none rw").is_err());
+        assert!(parse(b"1 2 0:4 net:[1] relative rw - nsfs nsfs rw").is_err());
     }
 
     #[test]

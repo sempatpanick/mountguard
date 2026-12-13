@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 — Unreleased
+## 0.1.0 — 2026-12-13
 
 - Added one-shot Linux diagnostics for local ext4 and XFS filesystems.
 - Added TOML example generation and offline validation.
