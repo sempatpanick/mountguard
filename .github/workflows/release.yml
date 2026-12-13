@@ -1,0 +1,60 @@
+name: Build release archives
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  archive:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --target "$TARGET"
+      - name: Build and test the native musl binary
+        run: |
+          export RUSTFLAGS="-C linker=rust-lld"
+          cargo +stable test --locked --target "$TARGET"
+          cargo +stable build --locked --release --target "$TARGET"
+      - name: Package and checksum
+        run: |
+          binary="target/$TARGET/release/mountguard"
+          version=$("$binary" --version | cut -d' ' -f2)
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Tag and Cargo version differ" >&2
+            exit 1
+          fi
+          name="mountguard-$version-$TARGET"
+          mkdir "$name"
+          cp -r "$binary" README.md LICENSE CONTRIBUTING.md SECURITY.md CHANGELOG.md examples docs "$name/"
+          tar -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          sha256sum -c "$name.tar.gz.sha256"
+          tar -xzf "$name.tar.gz" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/$name"
+          ./mountguard config validate -c examples/mountguard.toml
+          rc=0
+          ./mountguard check --json -c "$GITHUB_WORKSPACE/tests/fixtures/missing.toml" > report.json || rc=$?
+          test "$rc" -eq 1
+          jq -e '.ok == false and .mounts[0].state == "missing"' report.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: mountguard-${{ env.TARGET }}
+          path: |
+            mountguard-*.tar.gz
+            mountguard-*.tar.gz.sha256
+          if-no-files-found: error

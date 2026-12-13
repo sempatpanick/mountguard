@@ -1,0 +1,5 @@
+[[mounts]]
+name = "absent"
+path = "/mountguard-test-2a3742c1/missing"
+uuid = "12345678-abcd-4321-9876-abcdef123456"
+filesystem = "ext4"

@@ -1,0 +1,5 @@
+1 0 8:1 / / rw,relatime - ext4 /dev/root rw
+2 1 8:2 / /srv rw,relatime shared:1 master:3 - ext4 /dev/sdb1 rw,errors=remount-ro
+3 1 8:3 / /media/My\040Disk ro,nosuid - xfs /dev/sdc1 rw
+4 1 8:4 / /back\134040up rw - ext4 /dev/sdd1 ro
+5 1 8:2 /subdir /bind rw - ext4 /dev/sdb1 rw

@@ -1,0 +1,22 @@
+# How a check works
+
+MountGuard runs synchronously once per invocation. It keeps no persistent state and requires no daemon or Docker socket.
+
+1. `config.rs` validates the entire file before the first diagnostic read. It treats Linux paths as strings so offline validation also works on Windows.
+2. `linux.rs` reads `/proc/self/mountinfo` in the current mount namespace. `mountinfo.rs` parses the mount and parent IDs, device numbers, root, mount point, filesystem type and both sets of options. Decoding path escapes as bytes avoids lossy string comparisons.
+3. The lookup walks the target's prefixes from `/`. An ancestor alone cannot satisfy a check. Multiple entries at one prefix or a broken parent chain are ambiguous. A subdirectory bind mount also yields `unknown`.
+4. `diagnostics.rs` checks the filesystem type and calls a device lookup supplied by the host. The Linux implementation looks for `/sys/dev/block/MAJOR:MINOR` and follows the expected UUID link to a block device. It compares the device node's `st_rdev` with the mounted device number. Display names like `/dev/sda1` can change.
+5. Once identity matches, either a read-only mount flag or a read-only superblock flag causes `read_only`. Only positive evidence for every configured mount permits exit 0.
+6. The CLI reads the mount table again. A change anywhere in the table invalidates the snapshot and returns exit 2. A busy namespace may require a retry.
+
+## Limits
+
+MountGuard trusts the kernel view and the local udev database. Cloned UUIDs, stale links and reused device numbers can make those sources misleading. A whole-filesystem bind mount can resemble a direct mount. Containers may hide devices or expose a different namespace.
+
+The process never probes files on the target for liveness. Missing sysfs metadata can suggest a stale mount, while a hung device can still have valid metadata. Even two matching snapshots cannot prevent a change between a check and the next operation. Keep existing service dependencies and storage safeguards in place.
+
+## References
+
+- [Linux mountinfo fields and mount stacking](https://man7.org/linux/man-pages/man5/proc_pid_mountinfo.5.html)
+- [Kernel sysfs device-number links](https://docs.kernel.org/filesystems/sysfs.html)
+- [Linux device-number helpers](https://man7.org/linux/man-pages/man3/major.3.html)

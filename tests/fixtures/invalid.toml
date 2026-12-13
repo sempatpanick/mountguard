@@ -1,0 +1,5 @@
+[[mounts]]
+name = "invalid"
+path = "/srv"
+uuid = "12345678-abcd-4321-9876-abcdef123456"
+filesystem = "unsupported"

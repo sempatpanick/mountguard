@@ -1,0 +1,6 @@
+# Replace this example UUID with the filesystem UUID from lsblk -f.
+[[mounts]]
+name = "external-ssd"
+path = "/srv"
+uuid = "12345678-abcd-4321-9876-abcdef123456"
+filesystem = "ext4"
