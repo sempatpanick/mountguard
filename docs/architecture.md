@@ -11,6 +11,8 @@ MountGuard performs one inspection per diagnostic command or repeats it in the f
 
 `watch` retains the previous inspection result in memory. It compares complete reports, including device numbers and flags, so a device change is visible even if the state still matches. Snapshot errors are events and polling continues. Configuration errors stop the process before polling begins.
 
+Before inspecting, the monitor opens a separate descriptor for mount table notifications and registers an inotify watch on `/dev/disk/by-uuid`. Linux mount changes and udev link changes wake the monitor early. A delay of up to 200 ms combines bursts before the next inspection. The monitor discards queued events, reopens the watches and checks current metadata. Events never determine identity. The interval timer covers lost events and unavailable watches, including a missing UUID directory.
+
 ## Limits
 
 MountGuard trusts the kernel view and the local udev database. Cloned UUIDs, stale links and reused device numbers can make those sources misleading. A whole-filesystem bind mount can resemble a direct mount. Containers may hide devices or expose a different namespace.

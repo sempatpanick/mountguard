@@ -46,9 +46,9 @@ enum Command {
     Check,
     /// Include expected identity and observed mount metadata
     Doctor,
-    /// Poll mounts in the foreground and report changes
+    /// Monitor mounts in the foreground and report changes
     Watch {
-        /// Seconds to wait between inspections
+        /// Maximum seconds between inspections without a mount or device event
         #[arg(long, default_value = "10")]
         interval: NonZeroU32,
         /// Stop after this many inspections, including unchanged results
@@ -127,10 +127,11 @@ fn snapshot(config: &Config) -> Result<Vec<diagnostics::Report<'_>>, String> {
 fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
     use std::io::{self, Write};
     if let Command::Watch { interval, count } = cli.command {
+        let mut changes = linux::Changes::new();
         return watch::poll(
             count,
             || snapshot(config),
-            || std::thread::sleep(std::time::Duration::from_secs(interval.get().into())),
+            || changes.wait(std::time::Duration::from_secs(interval.get().into())),
             |event| {
                 match event {
                     Ok(reports) => print_reports(cli, reports),
@@ -158,11 +159,13 @@ fn print_reports(cli: &Cli, reports: &[diagnostics::Report<'_>]) {
                 continue;
             }
             println!("{}  {}  {:?}  {}", r.name, r.path, r.state, r.detail);
-            if matches!(cli.command, Command::Doctor | Command::Watch { .. }) {
+            if matches!(cli.command, Command::Doctor) {
                 println!(
                     "  expected  {}  UUID={}",
                     r.expected_filesystem, r.expected_uuid
                 );
+            }
+            if matches!(cli.command, Command::Doctor | Command::Watch { .. }) {
                 let mode = match r.read_only {
                     Some(true) => "ro",
                     Some(false) => "rw",

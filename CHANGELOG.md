@@ -1,8 +1,10 @@
 # Changelog
 
-## 0.2.0 — In development
+## 0.2.0 — 2026-12-13
 
 - Added foreground monitoring with `watch`, configurable polling and newline-delimited JSON output.
+- Recheck mounts when Linux reports mount table or filesystem UUID link changes.
+- Included a systemd service for unprivileged monitoring at boot and logging changes to the journal.
 
 ## 0.1.0 — 2026-12-13
 

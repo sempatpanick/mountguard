@@ -46,7 +46,7 @@ Configuration validation works on Windows too. Live diagnostics require Linux wi
 | `status` | List all configured mounts |
 | `check` | Print only issues in text mode |
 | `doctor` | Show expected identity and observed flags and device number |
-| `watch` | Print the first snapshot and subsequent changes (v0.2.0 development builds) |
+| `watch` | Print the first snapshot and subsequent changes |
 
 Use `-c FILE` or `--config FILE` to override `/etc/mountguard/config.toml`. Add `--json` to any command except `init`.
 
@@ -62,14 +62,14 @@ Use `-c FILE` or `--config FILE` to override `/etc/mountguard/config.toml`. Add 
 mountguard watch -c config.toml --interval 5 --json
 ```
 
-The foreground process checks immediately, then waits five seconds between checks (default 10). It prints a complete snapshot on the first check, whenever a result changes and after an inspection error clears. JSON mode writes one document per line. Repeated identical snapshots and errors stay quiet. Short interruptions between checks can go unnoticed.
+This example checks immediately and then every five seconds (default 10). Changes to the mount table or filesystem UUID links trigger earlier checks. The monitor prints the first snapshot, changes and the first result after an inspection error clears. JSON mode writes one document per line. Repeated identical snapshots and errors stay quiet. Short interruptions between checks can go unnoticed.
 
 Stop with Ctrl+C or add `--count 3` to exit after three checks, including unchanged results. The final check determines the exit code. Both options accept positive integers. Restart to load configuration changes.
+
+To start at boot and log changes to the system journal, follow the [systemd installation guide](docs/systemd.md). The service runs under a dedicated unprivileged account and continues monitoring when storage disappears.
 
 ## Development
 
 See the [configuration reference](docs/configuration.md), [architecture](docs/architecture.md), [contributing guide](CONTRIBUTING.md) and [security policy](SECURITY.md).
-
-Device event monitoring and automatic recovery remain future work.
 
 [MIT license](LICENSE)

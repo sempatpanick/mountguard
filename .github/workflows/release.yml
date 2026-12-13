@@ -40,7 +40,7 @@ jobs:
           fi
           name="mountguard-$version-$TARGET"
           mkdir "$name"
-          cp -r "$binary" README.md LICENSE CONTRIBUTING.md SECURITY.md CHANGELOG.md examples docs "$name/"
+          cp -r "$binary" README.md LICENSE CONTRIBUTING.md SECURITY.md CHANGELOG.md examples docs packaging "$name/"
           tar -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
           sha256sum -c "$name.tar.gz.sha256"
@@ -48,9 +48,11 @@ jobs:
           cd "$RUNNER_TEMP/$name"
           ./mountguard config validate -c examples/mountguard.toml
           rc=0
-          ./mountguard check --json -c "$GITHUB_WORKSPACE/tests/fixtures/missing.toml" > report.json || rc=$?
+          ./mountguard watch --count 2 --interval 1 --json -c "$GITHUB_WORKSPACE/tests/fixtures/missing.toml" > report.json || rc=$?
           test "$rc" -eq 1
+          test "$(wc -l < report.json)" -eq 1
           jq -e '.ok == false and .mounts[0].state == "missing"' report.json
+          test -f packaging/systemd/mountguard.service
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: mountguard-${{ env.TARGET }}

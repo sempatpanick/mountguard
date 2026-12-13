@@ -1,0 +1,27 @@
+[Unit]
+Description=MountGuard read-only storage monitor
+After=local-fs.target
+
+[Service]
+Type=exec
+User=mountguard
+Group=mountguard
+ExecStartPre=/usr/local/bin/mountguard config validate
+ExecStart=/usr/local/bin/mountguard watch --interval 10
+Restart=on-failure
+RestartSec=10s
+StandardOutput=journal
+StandardError=journal
+
+# Keep the host mount namespace and the real udev device links visible.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
