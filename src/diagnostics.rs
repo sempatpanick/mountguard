@@ -16,14 +16,14 @@ pub enum State {
     Unknown,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, PartialEq, Serialize)]
 pub struct Report<'a> {
     pub name: &'a str,
     pub path: &'a str,
     pub expected_uuid: &'a str,
     pub expected_filesystem: &'a str,
-    pub filesystem: Option<&'a str>,
-    pub device: Option<&'a str>,
+    pub filesystem: Option<String>,
+    pub device: Option<String>,
     pub read_only: Option<bool>,
     pub state: State,
     pub detail: String,
@@ -37,7 +37,7 @@ pub enum Identity {
 
 pub fn inspect<'a>(
     mount: &'a Mount,
-    entries: &'a [Entry],
+    entries: &[Entry],
     identify: impl FnOnce(&str, &str) -> Result<Identity, String>,
 ) -> Report<'a> {
     let mut report = Report {
@@ -63,8 +63,8 @@ pub fn inspect<'a>(
         }
         Ok(Some(entry)) => entry,
     };
-    report.device = Some(&entry.device);
-    report.filesystem = Some(&entry.filesystem);
+    report.device = Some(entry.device.clone());
+    report.filesystem = Some(entry.filesystem.clone());
     report.read_only = Some(entry.read_only);
     (report.state, report.detail) = if entry.filesystem != mount.filesystem {
         (

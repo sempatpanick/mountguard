@@ -5,11 +5,13 @@ mod diagnostics;
 mod linux;
 #[cfg(any(target_os = "linux", test))]
 mod mountinfo;
+#[cfg(any(target_os = "linux", test))]
+mod watch;
 
 use clap::{Parser, Subcommand};
 use config::Config;
 use serde_json::json;
-use std::{fs, path::PathBuf, process::ExitCode};
+use std::{fs, num::NonZeroU32, path::PathBuf, process::ExitCode};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -22,7 +24,7 @@ struct Cli {
         default_value = "/etc/mountguard/config.toml"
     )]
     config: PathBuf,
-    /// Print a JSON document for validation or diagnostics
+    /// Print JSON (one document per event for watch)
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -44,6 +46,15 @@ enum Command {
     Check,
     /// Include expected identity and observed mount metadata
     Doctor,
+    /// Poll mounts in the foreground and report changes
+    Watch {
+        /// Seconds to wait between inspections
+        #[arg(long, default_value = "10")]
+        interval: NonZeroU32,
+        /// Stop after this many inspections, including unchanged results
+        #[arg(long)]
+        count: Option<NonZeroU32>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -98,8 +109,7 @@ fn diagnose(_: &Cli, _: &Config) -> Result<u8, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
-    use diagnostics::State;
+fn snapshot(config: &Config) -> Result<Vec<diagnostics::Report<'_>>, String> {
     let snapshot = linux::table()?;
     let entries = mountinfo::parse(&snapshot)?;
     let reports: Vec<_> = config
@@ -110,16 +120,45 @@ fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
     if snapshot != linux::table()? {
         return Err("mount table changed during inspection, retry the check".into());
     }
-    let ok = reports.iter().all(|r| r.state == State::Matched);
+    Ok(reports)
+}
+
+#[cfg(target_os = "linux")]
+fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
+    use std::io::{self, Write};
+    if let Command::Watch { interval, count } = cli.command {
+        return watch::poll(
+            count,
+            || snapshot(config),
+            || std::thread::sleep(std::time::Duration::from_secs(interval.get().into())),
+            |event| {
+                match event {
+                    Ok(reports) => print_reports(cli, reports),
+                    Err(error) if cli.json => println!("{}", json!({"error":error})),
+                    Err(error) => eprintln!("mountguard: {error}"),
+                }
+                io::stdout().flush().map_err(|e| e.to_string())
+            },
+        );
+    }
+    let reports = snapshot(config)?;
+    print_reports(cli, &reports);
+    Ok(watch::exit_code(&reports))
+}
+
+#[cfg(target_os = "linux")]
+fn print_reports(cli: &Cli, reports: &[diagnostics::Report<'_>]) {
+    use diagnostics::State;
     if cli.json {
+        let ok = watch::exit_code(reports) == 0;
         println!("{}", json!({"ok":ok, "mounts":reports}));
     } else {
-        for r in &reports {
+        for r in reports {
             if matches!(cli.command, Command::Check) && r.state == State::Matched {
                 continue;
             }
             println!("{}  {}  {:?}  {}", r.name, r.path, r.state, r.detail);
-            if matches!(cli.command, Command::Doctor) {
+            if matches!(cli.command, Command::Doctor | Command::Watch { .. }) {
                 println!(
                     "  expected  {}  UUID={}",
                     r.expected_filesystem, r.expected_uuid
@@ -131,11 +170,10 @@ fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
                 };
                 println!(
                     "  observed  {}  device={}  mode={mode}",
-                    r.filesystem.unwrap_or("-"),
-                    r.device.unwrap_or("-")
+                    r.filesystem.as_deref().unwrap_or("-"),
+                    r.device.as_deref().unwrap_or("-")
                 );
             }
         }
     }
-    Ok(u8::from(!ok))
 }

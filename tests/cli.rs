@@ -30,6 +30,37 @@ fn config_validation_is_portable() {
 }
 
 #[test]
+fn watch_rejects_zero_interval_or_count() {
+    for flag in ["--interval", "--count"] {
+        let output = run(&["watch", flag, "0", "-c", SAMPLE], 2);
+        assert!(String::from_utf8_lossy(&output.stderr).contains(flag));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn watch_emits_one_json_line_for_two_identical_checks() {
+    let output = run(
+        &[
+            "watch",
+            "--count",
+            "2",
+            "--interval",
+            "1",
+            "--json",
+            "-c",
+            "tests/fixtures/missing.toml",
+        ],
+        1,
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    let report: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["mounts"][0]["state"], "missing");
+}
+
+#[test]
 fn configuration_errors_are_distinct_from_mount_issues() {
     let output = run(&["--json", "-c", "tests/fixtures/invalid.toml", "check"], 2);
     let error = serde_json::from_slice::<Value>(&output.stdout).unwrap();
