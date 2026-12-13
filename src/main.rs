@@ -65,6 +65,8 @@ enum Command {
     InspectReferences,
     /// Print an example TOML configuration to stdout
     Init,
+    /// Print a systemd generator for temporary masks of configured conflict units
+    TrialGenerator,
     /// Validate a configuration without accessing storage
     Config {
         #[command(subcommand)]
@@ -169,6 +171,25 @@ fn run(cli: &Cli) -> Result<u8, String> {
     let input =
         fs::read_to_string(&cli.config).map_err(|e| format!("{}: {e}", cli.config.display()))?;
     let config = Config::parse(&input)?;
+    if matches!(cli.command, Command::TrialGenerator) {
+        if cli.json || config.conflict_units.is_empty() {
+            return Err(
+                "trial-generator requires conflict_units and produces shell script output only"
+                    .into(),
+            );
+        }
+        // Config validation limits names to shell-safe unit characters. Emit
+        // only the reviewed list. Never source the policy or modify the host.
+        println!(
+            "#!/bin/sh\nset -eu\n# Install only under /run/systemd/system-generators for a supervised trial."
+        );
+        println!("test \"$0\" = /run/systemd/system-generators/mountguard-trial");
+        println!("test -n \"$2\"");
+        for unit in config.conflict_units {
+            println!("/usr/bin/ln -s /dev/null \"$2/{unit}\"");
+        }
+        return Ok(0);
+    }
     if matches!(cli.command, Command::Config { .. }) {
         let count = config.mounts.len();
         let services = config.services.len();

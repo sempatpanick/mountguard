@@ -90,6 +90,14 @@ fn inspect(target: &Service) -> Result<Instance, String> {
 }
 
 pub fn group_state(target: &Service, running: bool) -> Result<(), String> {
+    check_members(target, running, None)
+}
+
+pub fn released_group(target: &Service, activation: u64) -> Result<(), String> {
+    check_members(target, false, Some(activation))
+}
+
+fn check_members(target: &Service, running: bool, activation: Option<u64>) -> Result<(), String> {
     if target.members.is_empty() {
         return Ok(());
     }
@@ -108,20 +116,46 @@ pub fn group_state(target: &Service, running: bool) -> Result<(), String> {
     )?;
     group_links(target, &output)?;
     for member in &target.members {
-        let output = run(
-            Backend::Systemd,
-            &["show", "--property=Id,LoadState,ActiveState", "--", member],
-        )?;
+        let exception =
+            activation.filter(|stamp| *stamp > 0 && target.allow_failed_stops.contains(member));
+        let props = if exception.is_some() {
+            "--property=Id,LoadState,ActiveState,SubState,Result,MainPID,ControlPID,ControlGroup,Job,ExecMainCode,ExecMainStatus,ActiveEnterTimestampMonotonic,ActiveExitTimestampMonotonic"
+        } else {
+            "--property=Id,LoadState,ActiveState"
+        };
+        let output = run(Backend::Systemd, &["show", "--all", props, "--", member])?;
         let fields: HashMap<_, _> = output.lines().filter_map(|l| l.split_once('=')).collect();
         let expected = if running { "active" } else { "inactive" };
         if fields.get("Id") != Some(&member.as_str())
             || fields.get("LoadState") != Some(&"loaded")
-            || fields.get("ActiveState") != Some(&expected)
+            || (fields.get("ActiveState") != Some(&expected)
+                && !exception.is_some_and(|stamp| drained_stop_failure(&fields, stamp)))
         {
             return Err(format!("{member} is not verified {expected}"));
         }
     }
     Ok(())
+}
+
+// An explicitly listed service may have exited successfully and then
+// failed its stop hook. Never reset failed units or excuse a live cgroup.
+fn drained_stop_failure(fields: &HashMap<&str, &str>, stamp: u64) -> bool {
+    let timestamp = |key: &str| fields.get(key).and_then(|v| v.parse::<u64>().ok());
+    [
+        ("ActiveState", "failed"),
+        ("SubState", "failed"),
+        ("Result", "exit-code"),
+        ("MainPID", "0"),
+        ("ControlPID", "0"),
+        ("ControlGroup", ""),
+        ("Job", ""),
+        ("ExecMainCode", "1"),
+        ("ExecMainStatus", "0"),
+    ]
+    .iter()
+    .all(|(k, v)| fields.get(k) == Some(v))
+        && timestamp("ActiveEnterTimestampMonotonic").is_some_and(|t| t > 0 && t <= stamp)
+        && timestamp("ActiveExitTimestampMonotonic").is_some_and(|t| t >= stamp)
 }
 
 fn group_links(target: &Service, output: &str) -> Result<(), String> {
@@ -275,7 +309,12 @@ fn change(
 ) -> Result<Option<String>, String> {
     let current = inspect(target)?;
     let start = stopped_id.is_some();
-    if let Some(id) = stopped_id
+    if target.resume_after_loss {
+        let stamp = crate::handoff::inactive(config, target)?;
+        if stamp == 0 || stopped_id != Some(stamp.to_string().as_str()) {
+            return Err("systemd activation changed, inspect manually".into());
+        }
+    } else if let Some(id) = stopped_id
         && id != current.id
     {
         return Err("service identity changed".into());
@@ -283,7 +322,9 @@ fn change(
     if current.running == start {
         return Ok(None);
     }
-    group_state(target, current.running)?;
+    if !target.resume_after_loss {
+        group_state(target, current.running)?;
+    }
     crate::ownership::check(config)?;
     if !recheck() {
         return Err("mount state changed during service check".into());
@@ -439,15 +480,6 @@ impl Controller {
                 store.save("services.json", &(&self.boot, remaining))?;
             }
             let result = self.step(service, state, dry_run, |id| {
-                let id = if service.resume_after_loss {
-                    let stamp = crate::handoff::inactive(config, service)?;
-                    if stamp == 0 || id != Some(stamp.to_string().as_str()) {
-                        return Err("systemd activation changed, inspect manually".into());
-                    }
-                    Some(service.name.as_str())
-                } else {
-                    id
-                };
                 change(config, service, id, || {
                     let required = if id.is_some() {
                         Health::Verified
@@ -493,10 +525,27 @@ mod tests {
             manage: true,
             custom_target: false,
             resume_after_loss: false,
+            allow_failed_stops: vec![],
             members: vec![],
             tcp_port: None,
             verify: false,
         }
+    }
+
+    #[test]
+    fn stop_failure_needs_a_clean_main_exit_and_complete_release() {
+        let output = "ActiveState=failed\nSubState=failed\nResult=exit-code\nMainPID=0\nControlPID=0\nControlGroup=\nJob=\nExecMainCode=1\nExecMainStatus=0\nActiveEnterTimestampMonotonic=5\nActiveExitTimestampMonotonic=9";
+        let good: HashMap<_, _> = output.lines().map(|l| l.split_once('=').unwrap()).collect();
+        assert!(drained_stop_failure(&good, 7));
+        for key in good.keys() {
+            let mut bad = good.clone();
+            bad.remove(key);
+            assert!(!drained_stop_failure(&bad, 7));
+            bad.insert(key, "unexpected");
+            assert!(!drained_stop_failure(&bad, 7));
+        }
+        assert!(!drained_stop_failure(&good, 4));
+        assert!(!drained_stop_failure(&good, 10));
     }
 
     #[test]

@@ -174,6 +174,13 @@ pub fn run(config: &Config, conflicts: &[String], json: bool) -> Result<u8, Stri
             add("blocker", &s.name, &err)
         }
         if s.resume_after_loss {
+            for member in &s.allow_failed_stops {
+                add(
+                    "review",
+                    member,
+                    "explicit stop failure exception, verify cleanup and application restart safety",
+                );
+            }
             if let Err(err) = handoff::binding(config, s) {
                 add("blocker", &s.name, &err)
             }

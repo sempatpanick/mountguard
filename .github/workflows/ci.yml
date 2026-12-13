@@ -38,6 +38,9 @@ jobs:
           fi
           sudo bash tests/recovery-loop.sh target/release/mountguard ext4
           sudo bash tests/recovery-loop.sh target/release/mountguard xfs
+      - name: Verify ordered loss and trial rollback on disposable ext4 storage
+        if: runner.os == 'Linux'
+        run: sudo bash tests/systemd-trial.sh target/release/mountguard --disposable-vm
       - name: Verify a dedicated systemd group on the disposable runner
         if: matrix.os == 'ubuntu-24.04'
         run: |

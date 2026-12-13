@@ -32,6 +32,8 @@ pub struct Service {
     pub custom_target: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resume_after_loss: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_failed_stops: Vec<String>,
     #[serde(default)]
     pub members: Vec<String>,
     #[serde(default)]
@@ -196,6 +198,18 @@ impl Config {
                 return Err(format!(
                     "{name}: resume_after_loss requires manage and verify"
                 ));
+            }
+            let mut exceptions = HashSet::new();
+            for member in &service.allow_failed_stops {
+                if !service.resume_after_loss
+                    || !member.ends_with(".service")
+                    || !service.members.contains(member)
+                    || !exceptions.insert(member)
+                {
+                    return Err(format!(
+                        "{name}: allow_failed_stops requires unique service members and resume_after_loss"
+                    ));
+                }
             }
             if group {
                 if service.custom_target
@@ -444,6 +458,31 @@ mounts = ["external-ssd"]
             ),
         ] {
             assert!(Config::parse(&policy.replace(from, to)).is_err(), "{from}");
+        }
+    }
+
+    #[test]
+    fn failed_stop_exceptions_are_narrow_and_optional() {
+        let base = include_str!("../examples/migration.toml");
+        let config = Config::parse(base).unwrap();
+        assert!(
+            !serde_json::to_string(&config)
+                .unwrap()
+                .contains("allow_failed_stops")
+        );
+        let policy = |list: &str| format!("{base}\nallow_failed_stops = [{list}]");
+        let good = policy("'archive-api.service'");
+        assert!(Config::parse(&good).is_ok());
+        assert!(
+            Config::parse(&good.replace("resume_after_loss = true", "resume_after_loss = false"))
+                .is_err()
+        );
+        for list in [
+            "'archive-api.socket'",
+            "'other.service'",
+            "'archive-api.service','archive-api.service'",
+        ] {
+            assert!(Config::parse(&policy(list)).is_err());
         }
     }
 

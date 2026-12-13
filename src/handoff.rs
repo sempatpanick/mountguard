@@ -87,12 +87,45 @@ fn activation(target: &Service, running: bool) -> Result<u64, String> {
 
 pub fn inactive(config: &Config, target: &Service) -> Result<u64, String> {
     binding(config, target)?;
-    group_state(target, false)?;
-    activation(target, false)
+    let stamp = activation(target, false)?;
+    crate::protection::released_group(target, stamp)?;
+    if activation(target, false)? != stamp {
+        return Err("group activation changed during release".into());
+    }
+    Ok(stamp)
+}
+
+struct Witness {
+    stamp: u64,
+    stopping: Option<String>,
+}
+
+// A mount stop can be queued behind the units it is about to release.
+// An ordinary service stop, another volume or a start job is insufficient.
+fn stopping_mount(config: &Config, target: &Service, jobs: &str) -> Option<String> {
+    jobs.lines().find_map(|line| {
+        let mut cols = line.split_whitespace();
+        cols.next()?.parse::<u32>().ok()?;
+        let path = mount_path(cols.next()?)?;
+        if cols.next()? != "stop" || !matches!(cols.next()?, "waiting" | "running") {
+            return None;
+        }
+        config
+            .mounts
+            .iter()
+            .find(|m| m.path == path && target.mounts.contains(&m.name))
+            .map(|m| m.name.clone())
+    })
+}
+
+fn lost(reports: &[Report<'_>], name: &str) -> bool {
+    reports
+        .iter()
+        .any(|r| r.name == name && matches!(r.state, State::Missing | State::DeviceMissing))
 }
 
 #[derive(Default)]
-pub struct Evidence(HashMap<String, u64>);
+pub struct Evidence(HashMap<String, Witness>);
 
 impl Evidence {
     pub fn clear(&mut self) {
@@ -106,34 +139,80 @@ impl Evidence {
         reports: &[Report<'_>],
     ) -> Result<Option<u64>, String> {
         let key = target.label();
+        let mut previous = self.0.remove(&key);
         match storage(target, reports) {
             Storage::Present => {
-                self.0.remove(&key);
                 binding(config, target)?;
-                let before = activation(target, true)?;
-                group_state(target, true)?;
-                if activation(target, true)? == before
-                    && storage(target, &crate::snapshot(config)?) == Storage::Present
-                {
-                    self.0.insert(key, before);
+                let active = activation(target, true).and_then(|stamp| {
+                    group_state(target, true)?;
+                    if activation(target, true)? != stamp {
+                        return Err("group activation changed during inspection".into());
+                    }
+                    Ok(stamp)
+                });
+                // Until loss is independently verified, a pending job can
+                // preserve a prior witness but can never authorize a start.
+                let mut stopping = None;
+                if active.is_err() && previous.is_some() {
+                    let jobs = run(
+                        Backend::Systemd,
+                        &["list-jobs", "--no-legend", "--plain", "--full"],
+                    )?;
+                    stopping = stopping_mount(config, target, &jobs);
+                }
+                let fresh = crate::snapshot(config)?;
+                match storage(target, &fresh) {
+                    Storage::Present => {
+                        if let Ok(stamp) = active {
+                            self.0.insert(
+                                key,
+                                Witness {
+                                    stamp,
+                                    stopping: None,
+                                },
+                            );
+                        } else if let (Some(mut prior), Some(mount)) = (previous, stopping)
+                            && prior.stopping.as_ref().is_none_or(|m| *m == mount)
+                        {
+                            prior.stopping = Some(mount);
+                            self.0.insert(key, prior);
+                        } else {
+                            active?;
+                        }
+                        return Ok(None);
+                    }
+                    Storage::Unsafe => return Ok(None),
+                    Storage::Lost => {
+                        // Loss raced the systemd queries. Only carry forward
+                        // evidence established on a previous healthy poll.
+                        previous = previous
+                            .filter(|p| p.stopping.as_ref().is_none_or(|m| lost(&fresh, m)));
+                    }
                 }
             }
             Storage::Lost => {
-                if let Some(&before) = self.0.get(&key) {
+                previous =
+                    previous.filter(|p| p.stopping.as_ref().is_none_or(|m| lost(reports, m)));
+            }
+            Storage::Unsafe => return Ok(None),
+        }
+        if let Some(prior) = previous {
+            let after = match inactive(config, target) {
+                Ok(stamp) => stamp,
+                Err(error) => {
                     // Allow asynchronous member stops to settle on later polls.
-                    let after = inactive(config, target)?;
-                    self.0.remove(&key);
-                    if before == after
-                        && storage(target, &crate::snapshot(config)?) == Storage::Lost
-                    {
-                        return Ok(Some(before));
-                    }
-                    return Err("group activation or storage changed during handoff".into());
+                    self.0.insert(key, prior);
+                    return Err(error);
                 }
+            };
+            let fresh = crate::snapshot(config)?;
+            if prior.stamp == after
+                && storage(target, &fresh) == Storage::Lost
+                && prior.stopping.as_ref().is_none_or(|m| lost(&fresh, m))
+            {
+                return Ok(Some(after));
             }
-            Storage::Unsafe => {
-                self.0.remove(&key);
-            }
+            return Err("group activation or storage changed during handoff".into());
         }
         Ok(None)
     }
@@ -142,6 +221,29 @@ impl Evidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_an_exact_mount_stop_can_bridge_ordered_teardown() {
+        let cfg = Config::parse(include_str!("../examples/migration.toml")).unwrap();
+        let parse = |jobs| stopping_mount(&cfg, &cfg.services[0], jobs);
+        assert_eq!(
+            parse("23 mnt-archive.mount stop waiting").as_deref(),
+            Some("archive")
+        );
+        assert_eq!(
+            parse("12 other.mount stop waiting\n24 mnt-archive.mount stop running").as_deref(),
+            Some("archive")
+        );
+        for jobs in [
+            "",
+            "12 archive-stack.target stop running",
+            "12 mnt-archive.mount start waiting",
+            "12 other.mount stop waiting",
+            "12 mnt-archive.mount stop done",
+        ] {
+            assert!(parse(jobs).is_none());
+        }
+    }
+
     #[test]
     fn require_both_edges_to_the_exact_configured_mount() {
         let cfg = Config::parse(include_str!("../examples/migration.toml")).unwrap();
