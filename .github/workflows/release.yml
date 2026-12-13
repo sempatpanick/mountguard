@@ -33,6 +33,7 @@ jobs:
       - name: Package and checksum
         run: |
           binary="target/$TARGET/release/mountguard"
+          sudo bash tests/native-references.sh "$binary"
           version=$("$binary" --version | cut -d' ' -f2)
           if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
             echo "Tag and Cargo version differ" >&2
