@@ -44,7 +44,7 @@ To stop using the inventory, disable and stop `mountguard-discover.timer`, remov
 
 ## Explicit dependencies and dry runs
 
-See [the two-mount example](../examples/services.toml). Each `[[services]]` entry names one exact target and all its required mount names. Use a Docker container name or a systemd unit including its `.service` suffix. Dedicated [workload groups](advanced-recovery.md) can also use a `mountguard-*.target` with explicit members. Wildcards and duplicate targets are rejected. The default `manage = false` adds labels only.
+See [the two-mount example](../examples/services.toml). Each `[[services]]` entry names one exact target and all its required mount names. Use a Docker container name or a systemd unit including its `.service` suffix. Dedicated [workload groups](advanced-recovery.md) can also use a `mountguard-*.target` with explicit members. For an existing local target, see [systemd handoff](migration.md). Wildcards and duplicate targets are rejected. The default `manage = false` adds labels only.
 
 To preview a policy, set `manage = true` for the intended targets in a private test config. Use synthetic missing paths to simulate an outage without detaching storage.
 
@@ -58,6 +58,8 @@ Previews appear on stderr and in configured history or Discord output. Dry runs 
 ## Opt-in control
 
 Keep the packaged watcher in observation mode. For a separate control process, run `mountguard -c reviewed.toml watch --manage-services` with permission to manage the configured targets. Both the flag and `manage = true` on each target are required. Only explicit mount dependencies constrain control. Include every mount needed for startup in a trusted config. Exclude the monitor, its dependencies, storage recovery units and critical host infrastructure. Avoid competing restart policies.
+
+The following steps describe the default policy. With [resume_after_loss](migration.md), systemd owns the stop instead.
 
 1. A missing mount or device, wrong filesystem or device, or read-only state triggers one stop attempt per incident. An inspection gap or unknown state alone triggers no action.
 2. MountGuard checks the exact target, rechecks mount metadata and requests a stop only if the target is running. It verifies the stopped state and remembers the Docker ID or systemd unit in memory.

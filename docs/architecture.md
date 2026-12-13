@@ -21,7 +21,7 @@ Before inspecting, the monitor opens a separate descriptor for mount table notif
 
 `discovery.rs` queries the selected local backends only on `discover`. The optional timer publishes a JSON inventory separately from the watcher so Docker outages cannot block observation. The watcher combines discovered labels by mount path with configured service targets by mount name. A change to the labels refreshes stdout. Mount notifications use the current labels when the mount changes state.
 
-`protection.rs` handles the [explicit control policy](services.md#opt-in-control) independently of the inventory. Each service has one incident across all its required mounts. A fresh inspection gates each stop and start. The controller tracks successful stops only in process memory. An inspection error cannot clear ownership or trigger recovery.
+`protection.rs` handles the [explicit control policy](services.md#opt-in-control) independently of the inventory. Each service has one incident across all its required mounts. A fresh inspection gates each stop and start. Optional checkpoints preserve confirmed stops within the same boot. The [handoff policy](migration.md) can also record a systemd stop during a verified storage loss. An inspection error cannot clear ownership or trigger recovery.
 
 ## Recovery scheduling
 

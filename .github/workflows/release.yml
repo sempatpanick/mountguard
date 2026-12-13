@@ -51,6 +51,8 @@ jobs:
           ./mountguard config validate -c examples/recovery.toml --json | jq -e '.recoverable == 1'
           ./mountguard config validate -c examples/workloads.toml --json | jq -e '.recoverable == 1 and .managed == 1'
           test -f docs/advanced-recovery.md
+          ./mountguard config validate -c examples/migration.toml --json | jq -e '.recoverable == 1 and .managed == 1'
+          test -f docs/migration.md
           rc=0
           ./mountguard watch --count 2 --interval 1 --json -c "$GITHUB_WORKSPACE/tests/fixtures/missing.toml" > report.json || rc=$?
           test "$rc" -eq 1

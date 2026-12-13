@@ -47,6 +47,7 @@ Configuration validation works on Windows too. Live diagnostics require Linux wi
 | `check` | Print only issues in text mode |
 | `doctor` | Show expected identity and observed flags and device number |
 | `discover` | List Docker and systemd dependencies for each configured mount |
+| `audit` | Check migration readiness, active mount topology and stale process references |
 | `orphans` | Report suspected Docker and containerd leftovers on the host |
 | `health` | Check configured applications and their required storage |
 | `watch` | Print the first snapshot and subsequent changes |
@@ -56,7 +57,7 @@ Use `-c FILE` or `--config FILE` to override `/etc/mountguard/config.toml`. Add 
 | Exit | Meaning |
 | --- | --- |
 | 0 | Command succeeded. For diagnostics, every mount matched. |
-| 1 | A mount or configured health check failed, or the orphan scan found candidates. |
+| 1 | A mount or configured health check failed, the audit found blockers, or the orphan scan found candidates. |
 | 2 | Invalid arguments, bad configuration, unsupported system or unreliable mount table. |
 
 ## Watch for changes
@@ -98,6 +99,10 @@ mountguard -c examples/recovery.toml watch --dry-run --count 1
 ```
 
 The example uses a synthetic UUID. Exit 1 is expected if the target is missing. The normal systemd watcher never enables recovery.
+
+## Check migration readiness
+
+Run `sudo mountguard -c proposed.toml audit --json` before changing recovery owners. Exit 1 indicates blockers. Exit 0 still requires review. The [migration guide](docs/migration.md) covers shared mount propagation, detached working directories and existing systemd groups. The [sample configuration](examples/migration.toml) keeps teardown with the host.
 
 ## Recover workloads
 

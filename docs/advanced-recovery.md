@@ -21,7 +21,7 @@ With `check_orphans = true` under `[mounts.recovery]`, candidates anywhere on th
 
 ## Recover a workload group
 
-Use a dedicated systemd target named `mountguard-*.target`. The prefix reserves an explicit set of targets for this feature. For example, a local `mountguard-archive.target` could contain the following unit section.
+Use a dedicated systemd target named `mountguard-*.target`. For an existing local group, review the [custom target policy](migration.md#reuse-an-existing-systemd-group). For example, a local `mountguard-archive.target` could contain the following unit section.
 
 ```ini
 [Unit]
@@ -33,7 +33,7 @@ Add `PartOf=mountguard-archive.target` under `[Unit]` for both members. Review [
 
 The exact `members` list must equal both the union of Wants and Requires and the ConsistsOf list. Members can be services, sockets and mount units. Stopping a group can unmount its member mount units through systemd. Only include reviewed auxiliary mounts. Exclude the monitored mount itself, critical infrastructure and anything managed independently. Do not list a member in overlapping groups or manage it individually.
 
-Service control requires `manage = true` and `--manage-services`. MountGuard checks the group and all members before and after each operation. It stops a fully active group on a known storage failure and resumes a confirmed stop after all required mounts match. If systemd stops the group first, MountGuard does not acquire permission to start it. Partial groups, failed actions, unexpected members and changed identities require review. Discovery never grants control.
+Service control requires `manage = true` and `--manage-services`. MountGuard checks the group and all members before and after each operation. It stops a fully active group on a known storage failure and resumes a confirmed stop after all required mounts match. The default behavior leaves a group stopped by systemd alone. The separate [resume_after_loss policy](migration.md#resume-a-group-stopped-during-storage-loss) can authorize a verified handoff. Partial groups, failed actions, unexpected members and changed identities require review. Discovery never grants control.
 
 ### Verify the application
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.0 — 2026-12-13
+
+- Added a read-only `audit` command with migration blockers, mount topology, competing unit checks and process references.
+- Added a bounded wait for host-managed release of shared storage. Direct stale cleanup still refuses shared mounts.
+- Added reviewed local systemd targets and opt-in recovery after a group stops during observed storage loss.
+- Added disposable tests for shared parents, overlay and bind mounts, detached working directories and systemd-initiated stops.
+
 ## 0.6.0 — 2026-12-13
 
 - Added separately authorized normal unmounts for previously verified, isolated stale mounts. Busy or ambiguous targets require manual intervention.
