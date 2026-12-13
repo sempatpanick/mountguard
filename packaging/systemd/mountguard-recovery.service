@@ -1,0 +1,25 @@
+[Unit]
+Description=MountGuard opt-in recovery of missing local filesystems
+After=local-fs.target
+
+[Service]
+Type=exec
+User=root
+StateDirectory=mountguard-recovery
+StateDirectoryMode=0700
+ExecStartPre=/usr/local/bin/mountguard config validate
+ExecStart=/usr/local/bin/mountguard watch --recover --history-dir /var/lib/mountguard-recovery
+# Restarting resets the per-process retry budget.
+Restart=no
+# Mount operations must be visible in the host mount namespace.
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

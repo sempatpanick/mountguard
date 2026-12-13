@@ -15,6 +15,16 @@ pub enum Kind<'a> {
     InspectionFailed,
     InspectionResumed,
     #[cfg(target_os = "linux")]
+    Recovery {
+        name: &'a str,
+        path: &'a str,
+        action: &'a str,
+        attempt: u32,
+        limit: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        retry_seconds: Option<u64>,
+    },
+    #[cfg(target_os = "linux")]
     Service {
         target: &'a str,
         action: &'a str,
@@ -38,7 +48,7 @@ pub struct Event<'a> {
 }
 
 #[derive(Default)]
-struct Tracker {
+pub struct Tracker {
     started: bool,
     inspection_failed: bool,
     // Preserve the start of an incident through changing symptoms and gaps.
@@ -89,7 +99,6 @@ impl Tracker {
 }
 
 pub struct Monitor<'a> {
-    tracker: Tracker,
     history: Option<&'a Path>,
     discord: Option<Discord>,
 }
@@ -103,18 +112,14 @@ impl<'a> Monitor<'a> {
                 None
             }
         });
-        Self {
-            tracker: Tracker::default(),
-            history,
-            discord,
-        }
+        Self { history, discord }
     }
 
-    pub fn observe(&mut self, sample: &Sample<'_>) {
+    pub fn observe(&self, tracker: &mut Tracker, sample: &Sample<'_>) {
         if self.history.is_none() && self.discord.is_none() {
             return;
         }
-        for kind in self.tracker.transitions(sample, Instant::now()) {
+        for kind in tracker.transitions(sample, Instant::now()) {
             self.record(kind);
         }
     }
@@ -234,11 +239,12 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let path = dir.join("events.jsonl");
         fs::File::create(&path).unwrap().set_len(MAX_BYTES).unwrap();
-        let mut monitor = Monitor::new(Some(&dir), Some(&dir.join("missing")));
+        let monitor = Monitor::new(Some(&dir), Some(&dir.join("missing")));
+        let mut tracker = Tracker::default();
         let mut sample = Ok(vec![report("ssd", State::ReadOnly)]);
-        monitor.observe(&sample);
+        monitor.observe(&mut tracker, &sample);
         sample.as_mut().unwrap()[0].detail.push('!');
-        monitor.observe(&sample);
+        monitor.observe(&mut tracker, &sample);
         let log = fs::read_to_string(&path).unwrap();
         assert_eq!(log.lines().count(), 2);
         assert!(!log.contains("sensitive") && !log.contains("private"));

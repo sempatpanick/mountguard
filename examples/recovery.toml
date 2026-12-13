@@ -1,0 +1,13 @@
+# Example only. Replace the UUID, path and type with a verified fstab entry.
+# The policy is inert until watch is started with --recover.
+[[mounts]]
+name = "archive"
+path = "/mnt/archive"
+uuid = "12345678-abcd-4321-9876-abcdef123456"
+filesystem = "ext4"
+
+[mounts.recovery]
+enabled = true
+max_attempts = 3
+initial_delay_secs = 5
+max_delay_secs = 60

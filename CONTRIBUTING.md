@@ -13,7 +13,9 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-Linux tests read the current process's mount table. Windows tests cover parsing, decisions, offline commands and the unsupported-platform response. Tests use synthetic device lookups for failure scenarios. No test requires root or a physical drive.
+Linux tests read the current process's mount table. Windows tests cover parsing, decisions, offline commands and the unsupported-platform response. Cargo tests use synthetic device lookups for failure scenarios and require neither root nor a physical drive.
+
+For the separate privileged integration test, use a disposable Linux runner with loop devices, util-linux, e2fsprogs and xfsprogs. Run `sudo bash tests/recovery-loop.sh target/release/mountguard ext4`, then repeat with `xfs`. The script uses a private mount namespace, formats a fresh regular file and attaches it to a temporary loop device. The standard Cargo test suite remains unprivileged.
 
 For a change to diagnostics, include the expected state, exit code and JSON fields. Cover missing evidence and an ordinary successful lookup. Preserve read-only behavior. Keep experiments with disconnection or damaged filesystems on disposable test systems.
 

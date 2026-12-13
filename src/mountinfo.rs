@@ -11,6 +11,15 @@ pub struct Entry {
     pub read_only: bool,
 }
 
+#[cfg(target_os = "linux")]
+pub fn occupied(entries: &[Entry], path: &str, device: &str) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    entries.iter().any(|entry| {
+        entry.device == device
+            || std::path::Path::new(std::ffi::OsStr::from_bytes(&entry.path)).starts_with(path)
+    })
+}
+
 // Paths in mountinfo are byte strings. Never turn invalid UTF-8 into a match
 // for a configured U+FFFD, or decode a literal backslash twice.
 fn decode(input: &[u8]) -> Option<Vec<u8>> {

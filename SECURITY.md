@@ -7,3 +7,5 @@ Include the version, operating system, mount namespace, minimal reproduction and
 Run MountGuard with the least privileges needed to read metadata. Protect configuration files from untrusted writers. Treat output as potentially sensitive. MountGuard assumes trusted kernel and device metadata and cannot authorize storage access or guarantee data integrity.
 
 Keep Docker socket access out of the observation service. Protect the separate discovery job, executable, configuration and inventory directory from untrusted writes. A control process can change the state of explicitly managed workloads. Review its configuration and service manager permissions before use. Keep webhook URLs private and redact service names when sharing logs.
+
+Recovery is a privileged operation. Use only trusted local devices with unique UUIDs and a trusted configuration, fstab, executable and target hierarchy. A cloned filesystem can carry the same UUID. Metadata checks cannot authenticate storage. Never run competing recovery managers for the same mount. See [recovery limitations](docs/recovery.md) before enabling writes.

@@ -217,3 +217,31 @@ manage = true
     fs::remove_file(config).unwrap();
     fs::remove_dir(dir).unwrap();
 }
+
+#[test]
+fn recovery_needs_a_policy_and_an_explicit_live_flag() {
+    let sample = "examples/recovery.toml";
+    let validation = run(&["-c", sample, "config", "validate", "--json"], 0);
+    let data: Value = serde_json::from_slice(&validation.stdout).unwrap();
+    assert_eq!(data["recoverable"], 1);
+    let both = run(
+        &[
+            "-c",
+            sample,
+            "watch",
+            "--dry-run",
+            "--recover",
+            "--count",
+            "1",
+        ],
+        2,
+    );
+    assert!(String::from_utf8_lossy(&both.stderr).contains("--dry-run"));
+    #[cfg(target_os = "linux")]
+    {
+        let disabled = run(&["-c", SAMPLE, "watch", "--recover", "--count", "1"], 2);
+        assert!(
+            String::from_utf8_lossy(&disabled.stderr).contains("enabled mount recovery policy")
+        );
+    }
+}

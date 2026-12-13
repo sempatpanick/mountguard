@@ -11,7 +11,7 @@ external-ssd  /srv  Missing  no mount at this exact path
   observed  -  device=-  mode=-
 ```
 
-**MountGuard monitors local ext4 and XFS volumes in observation-only mode by default.** It never remounts storage or repairs a filesystem. Optional service control requires explicit configuration and a command-line flag. A match describes the metadata at inspection time. The disk can still be unresponsive or disconnect after the check.
+**MountGuard monitors local ext4 and XFS volumes in observation-only mode by default.** Mount recovery and service control each require explicit configuration and a command-line flag. MountGuard never unmounts, formats or repairs filesystems. A match describes the metadata at inspection time. The disk can still be unresponsive or disconnect after the check.
 
 ## Try it
 
@@ -85,6 +85,17 @@ Paste the webhook URL at the hidden prompt. MountGuard sends a startup message, 
 Run `mountguard discover --docker` or `mountguard discover --systemd` on the host with appropriate read access. Omit both flags to query both sources. Discovery covers all configured mount paths. Add explicit dependencies in TOML for workloads with indirect storage use.
 
 The [service guide](docs/services.md) covers the optional inventory timer, Discord impact reports, dry runs and opt-in service protection. The [multi-mount example](examples/services.toml) works without Docker or systemd for offline validation.
+
+## Recover a missing mount
+
+If an expected disk returns while its mount point is empty, MountGuard can verify the disk and mount it again. The [recovery guide](docs/recovery.md) covers prerequisites, refusal conditions and retry limits. Start with a [separate example configuration](examples/recovery.toml) and preview the policy.
+
+```sh
+mountguard -c examples/recovery.toml config validate
+mountguard -c examples/recovery.toml watch --dry-run --count 1
+```
+
+The example uses a synthetic UUID. Exit 1 is expected if the target is missing. The normal systemd watcher never enables recovery.
 
 ## Development
 

@@ -1,0 +1,527 @@
+use crate::{
+    config::{Config, Mount, Recovery},
+    diagnostics::{Identity, Report, State},
+    events::{Kind, Monitor},
+    linux, mountinfo,
+    watch::{Phase, Sample, Schedule},
+};
+use std::{
+    collections::HashMap,
+    fs::{self, File, OpenOptions},
+    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, Instant},
+};
+
+pub fn lock() -> Result<File, String> {
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        return Err("live recovery requires root in the host mount namespace".into());
+    }
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open("/run/mountguard-recovery.lock")
+        .map_err(|e| format!("cannot open recovery lock: {e}"))?;
+    file.try_lock()
+        .map_err(|e| format!("cannot acquire exclusive recovery lock: {e}"))?;
+    Ok(file)
+}
+
+#[derive(Default)]
+pub struct Controller {
+    incidents: HashMap<String, Incident>,
+}
+
+#[derive(Default)]
+struct Incident {
+    attempts: u32,
+    next: Option<Instant>,
+    blocked: Option<&'static str>,
+}
+
+enum Outcome {
+    Blocked(&'static str),
+    Attempted(&'static str),
+}
+
+impl Incident {
+    fn step(
+        &mut self,
+        policy: &Recovery,
+        now: Instant,
+        schedule: &mut Schedule,
+        attempt: impl FnOnce() -> Outcome,
+    ) -> Option<(&'static str, Option<u64>)> {
+        if self.attempts >= policy.max_attempts {
+            return None;
+        }
+        if let Some(deadline) = self.next
+            && deadline > now
+        {
+            sooner(schedule, deadline - now);
+            return None;
+        }
+        match attempt() {
+            Outcome::Blocked(reason) => {
+                if self.blocked.replace(reason) == Some(reason) {
+                    return None;
+                }
+                Some((reason, None))
+            }
+            Outcome::Attempted(result) => {
+                self.attempts += 1;
+                self.blocked = None;
+                schedule.verify = true;
+                if self.attempts == policy.max_attempts {
+                    self.next = None;
+                    return Some((result, None));
+                }
+                let seconds =
+                    (policy.initial_delay_secs << (self.attempts - 1)).min(policy.max_delay_secs);
+                let delay = Duration::from_secs(seconds);
+                self.next = Some(Instant::now() + delay);
+                sooner(schedule, delay);
+                Some((result, Some(seconds)))
+            }
+        }
+    }
+}
+
+fn sooner(schedule: &mut Schedule, delay: Duration) {
+    schedule.retry_after = Some(schedule.retry_after.map_or(delay, |d| d.min(delay)));
+}
+
+impl Controller {
+    pub fn update(
+        &mut self,
+        config: &Config,
+        sample: &Sample<'_>,
+        phase: Phase,
+        dry: bool,
+        events: &Monitor<'_>,
+    ) -> Schedule {
+        let mut schedule = Schedule::default();
+        let Ok(reports) = sample else { return schedule };
+        self.verified(config, reports, events);
+        if matches!(phase, Phase::Verify) {
+            return schedule;
+        }
+        for (mount, report) in config.mounts.iter().zip(reports) {
+            if !mount.recovery.enabled {
+                continue;
+            }
+            if report.state != State::Missing {
+                continue;
+            }
+            let incident = self.incidents.entry(mount.name.clone()).or_default();
+            let result = incident.step(&mount.recovery, Instant::now(), &mut schedule, || {
+                recover(config, mount, reports, dry).unwrap_or_else(Outcome::Blocked)
+            });
+            if let Some((action, delay)) = result {
+                announce(events, mount, incident.attempts, action, delay);
+            }
+        }
+        schedule
+    }
+
+    // Called after a fresh inspection, including the post-command verification.
+    fn verified(&mut self, config: &Config, reports: &[Report<'_>], events: &Monitor<'_>) {
+        for (mount, report) in config.mounts.iter().zip(reports) {
+            if report.state == State::Matched {
+                self.incidents.remove(&mount.name);
+            } else if let Some(state) = self.incidents.get_mut(&mount.name)
+                && state.attempts == mount.recovery.max_attempts
+                && state.blocked.is_none()
+            {
+                let action = "retry budget exhausted, inspect manually";
+                state.blocked = Some(action);
+                announce(events, mount, state.attempts, action, None);
+            }
+        }
+    }
+}
+
+fn announce(
+    events: &Monitor<'_>,
+    mount: &Mount,
+    attempt: u32,
+    action: &str,
+    retry_seconds: Option<u64>,
+) {
+    let limit = mount.recovery.max_attempts;
+    eprintln!("mountguard: {}: {action} ({attempt}/{limit})", mount.name);
+    events.record(Kind::Recovery {
+        name: &mount.name,
+        path: &mount.path,
+        action,
+        attempt,
+        limit,
+        retry_seconds,
+    });
+}
+
+// Accept only a unique local UUID row and ordinary mount flags. Do not
+// delegate fstab lookup, device selection or helper execution to mount.
+fn options<'a>(fstab: &'a str, mount: &Mount) -> Result<&'a str, &'static str> {
+    let mut found = None;
+    for line in fstab
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
+        let mut fields = line.split_ascii_whitespace();
+        let source = fields.next().unwrap_or_default();
+        let path = fields
+            .next()
+            .unwrap_or_default()
+            .replace(r"\040", " ")
+            .replace(r"\134", r"\");
+        let id = source
+            .strip_prefix("UUID=")
+            .is_some_and(|u| u.eq_ignore_ascii_case(&mount.uuid));
+        let target = Path::new(&path) == Path::new(&mount.path);
+        if !id && !target {
+            continue;
+        }
+        if !id || path != mount.path || fields.next() != Some(&mount.filesystem) || found.is_some()
+        {
+            return Err("conflicting or duplicate fstab entry");
+        }
+        let flags = fields.next().ok_or("missing fstab mount options")?;
+        for flag in flags.split(',') {
+            if !matches!(
+                flag,
+                "defaults"
+                    | "rw"
+                    | "nofail"
+                    | "auto"
+                    | "noatime"
+                    | "nodiratime"
+                    | "relatime"
+                    | "strictatime"
+                    | "lazytime"
+                    | "nosuid"
+                    | "nodev"
+                    | "noexec"
+                    | "sync"
+                    | "dirsync"
+                    | "discard"
+                    | "errors=remount-ro"
+                    | "x-systemd.device-bound"
+                    | "x-systemd.rw-only"
+            ) && !flag
+                .strip_prefix("x-systemd.device-timeout=")
+                .is_some_and(|value| {
+                    !value.is_empty()
+                        && value
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'.')
+                })
+            {
+                return Err("unsupported or unsafe fstab option");
+            }
+        }
+        found = Some(flags);
+    }
+    found.ok_or("no matching UUID entry in /etc/fstab")
+}
+
+fn device(mount: &Mount) -> Result<(PathBuf, String), &'static str> {
+    let link = Path::new("/dev/disk/by-uuid").join(&mount.uuid);
+    let source = fs::canonicalize(&link).map_err(|_| "waiting for expected UUID device")?;
+    let meta = fs::metadata(&source).map_err(|_| "device unavailable")?;
+    if !source.starts_with("/dev") || !meta.file_type().is_block_device() {
+        return Err("expected a local block device");
+    }
+    let dev = meta.rdev();
+    let number = format!("{}:{}", libc::major(dev), libc::minor(dev));
+    if !matches!(
+        linux::identify(&number, &mount.uuid),
+        Ok(Identity::Verified)
+    ) {
+        return Err("device identity unavailable");
+    }
+    Ok((source, number))
+}
+
+fn safe_target(mount: &Mount, number: &str, reports: &[Report<'_>]) -> Result<(), &'static str> {
+    let path = Path::new(&mount.path);
+    if reports
+        .iter()
+        .any(|r| r.path != mount.path && path.starts_with(r.path) && r.state != State::Matched)
+    {
+        return Err("parent mount is not verified");
+    }
+    let table = linux::table().map_err(|_| "mount table unavailable")?;
+    let entries = mountinfo::parse(&table).map_err(|_| "invalid mount table")?;
+    if !matches!(mountinfo::lookup(&entries, &mount.path), Ok(None))
+        || mountinfo::occupied(&entries, &mount.path, number)
+    {
+        return Err("device in use or target occupied");
+    }
+    let ancestors: Vec<_> = path.ancestors().collect();
+    for parent in ancestors.into_iter().rev() {
+        let meta = fs::symlink_metadata(parent).map_err(|_| "target directory unavailable")?;
+        if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+            return Err("target and ancestors must be protected root-owned directories");
+        }
+    }
+    if fs::read_dir(path)
+        .map_err(|_| "cannot inspect target directory")?
+        .next()
+        .is_some()
+    {
+        return Err("target directory is not empty");
+    }
+    if linux::table().as_ref() != Ok(&table) {
+        return Err("mount table changed before recovery");
+    }
+    Ok(())
+}
+
+fn tool(program: &str) -> Command {
+    let mut cmd = Command::new("/usr/bin/timeout");
+    cmd.env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("LC_ALL", "C")
+        .args(["--kill-after=2", "30", program]);
+    cmd
+}
+
+fn signature(data: &[u8], mount: &Mount) -> bool {
+    let Ok(text) = std::str::from_utf8(data) else {
+        return false;
+    };
+    let fields = text.lines().filter_map(|line| line.split_once('='));
+    let mut uuid = None;
+    let mut filesystem = None;
+    for (key, value) in fields {
+        match key {
+            "UUID" if uuid.is_none() => uuid = Some(value),
+            "TYPE" if filesystem.is_none() => filesystem = Some(value),
+            "UUID" | "TYPE" => return false,
+            _ => {}
+        }
+    }
+    uuid == Some(&mount.uuid) && filesystem == Some(&mount.filesystem)
+}
+
+fn recover(
+    config: &Config,
+    mount: &Mount,
+    reports: &[Report<'_>],
+    dry: bool,
+) -> Result<Outcome, &'static str> {
+    let (source, number) = device(mount)?;
+    let fstab = fs::read_to_string("/etc/fstab").map_err(|_| "cannot read /etc/fstab")?;
+    let flags = options(&fstab, mount)?;
+    safe_target(mount, &number, reports)?;
+    if dry {
+        return Ok(Outcome::Blocked(
+            "would probe UUID and filesystem before mounting",
+        ));
+    }
+    let probe = tool("/usr/sbin/blkid")
+        .args(["-p", "-o", "export", "-s", "UUID", "-s", "TYPE"])
+        .arg(&source)
+        .output();
+    if !probe.is_ok_and(|out| out.status.success() && signature(&out.stdout, mount)) {
+        return Ok(Outcome::Attempted(
+            "filesystem probe failed or identity mismatch, mount refused",
+        ));
+    }
+    // From the first probe onward, even a failed recheck consumes a try.
+    let Ok(fresh) = crate::snapshot(config) else {
+        return Ok(Outcome::Attempted("inspection failed before mount"));
+    };
+    if !device(mount).is_ok_and(|(path, id)| path == source && id == number)
+        || fs::read_to_string("/etc/fstab").as_ref().ok() != Some(&fstab)
+    {
+        return Ok(Outcome::Attempted("device or fstab changed before mount"));
+    }
+    if let Err(reason) = safe_target(mount, &number, &fresh) {
+        return Ok(Outcome::Attempted(reason));
+    }
+    let result = tool("/usr/bin/mount")
+        .args([
+            "--internal-only",
+            "--read-write",
+            "--types",
+            &mount.filesystem,
+            "--options",
+            flags,
+            "--source",
+        ])
+        .arg(source)
+        .arg("--target")
+        .arg(&mount.path)
+        .output();
+    Ok(Outcome::Attempted(
+        if result.is_ok_and(|out| out.status.success()) {
+            "mount command completed, verifying"
+        } else {
+            "mount command failed, verifying"
+        },
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn example() -> Config {
+        Config::parse(include_str!("../examples/recovery.toml")).unwrap()
+    }
+
+    #[test]
+    fn bounded_exponential_delays_survive_wakeups_and_blocked_checks() {
+        let policy = Recovery {
+            enabled: true,
+            max_attempts: 5,
+            initial_delay_secs: 2,
+            max_delay_secs: 7,
+        };
+        let mut state = Incident::default();
+        let mut now = Instant::now();
+        for delay in [Some(2), Some(4), Some(7), Some(7), None] {
+            let mut schedule = Schedule::default();
+            let mut step =
+                || state.step(&policy, now, &mut schedule, || Outcome::Blocked("absent"));
+            assert_eq!(step(), Some(("absent", None)));
+            assert_eq!(step(), None);
+            assert!(!schedule.verify);
+            assert_eq!(
+                state.step(&policy, now, &mut schedule, || Outcome::Attempted("failed")),
+                Some(("failed", delay))
+            );
+            assert!(schedule.verify);
+            assert_eq!(schedule.retry_after, delay.map(Duration::from_secs));
+            if let Some(deadline) = state.next {
+                now = deadline;
+                let mut pending = Schedule::default();
+                assert_eq!(
+                    state.step(
+                        &policy,
+                        now - Duration::from_secs(1),
+                        &mut pending,
+                        || panic!()
+                    ),
+                    None
+                );
+                assert_eq!(pending.retry_after, Some(Duration::from_secs(1)));
+            }
+        }
+        assert_eq!(state.attempts, 5);
+        assert_eq!(
+            state.step(
+                &policy,
+                now + Duration::from_secs(3600),
+                &mut Schedule::default(),
+                || panic!()
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn only_verified_matches_reset_the_corresponding_budget() {
+        let cfg = example();
+        let mut ctl = Controller::default();
+        let monitor = Monitor::new(None, None);
+        for name in ["archive", "other"] {
+            ctl.incidents.insert(
+                name.into(),
+                Incident {
+                    attempts: 3,
+                    ..Incident::default()
+                },
+            );
+        }
+        let entries = mountinfo::parse(b"1 0 0:1 / / rw - tmpfs tmpfs rw\n").unwrap();
+        let mut report =
+            crate::diagnostics::inspect(&cfg.mounts[0], &entries, |_, _| unreachable!());
+        ctl.update(
+            &cfg,
+            &Err("unstable".into()),
+            Phase::Inspect,
+            false,
+            &monitor,
+        );
+        for state in [
+            State::Missing,
+            State::ReadOnly,
+            State::WrongDevice,
+            State::DeviceMissing,
+            State::WrongFilesystem,
+            State::Unknown,
+        ] {
+            report.state = state;
+            ctl.verified(&cfg, std::slice::from_ref(&report), &monitor);
+            assert_eq!(ctl.incidents["archive"].attempts, 3);
+        }
+        report.state = State::Matched;
+        ctl.verified(&cfg, &[report], &monitor);
+        assert!(!ctl.incidents.contains_key("archive"));
+        assert_eq!(ctl.incidents["other"].attempts, 3);
+    }
+
+    #[test]
+    fn fstab_requires_one_matching_uuid_path_type_and_safe_flags() {
+        let mut cfg = example();
+        let m = &mut cfg.mounts[0];
+        m.path = "/mnt/My Disk".into();
+        let good = format!(
+            "UUID={} /mnt/My\\040Disk ext4 defaults,nodev,noatime 0 0\n",
+            m.uuid
+        );
+        assert_eq!(options(&good, m), Ok("defaults,nodev,noatime"));
+        for invalid in [
+            String::new(),
+            good.repeat(2),
+            good.replace("ext4", "xfs"),
+            good.replace("UUID=", "PARTUUID="),
+            good.replace("My", "Other"),
+            good.replace("defaults", "ro"),
+            good.replace("nodev", "bind"),
+            good.replace("defaults", "remount"),
+            good.replace("defaults", "noauto"),
+            good.replace("nodev", "x-systemd.automount"),
+            format!("{good}/dev/other /mnt/My\\040Disk ext4 defaults 0 0"),
+        ] {
+            assert!(options(&invalid, m).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn probe_requires_complete_unambiguous_identity() {
+        let cfg = example();
+        let m = &cfg.mounts[0];
+        let good = format!("DEVNAME=/dev/test\nUUID={}\nTYPE=ext4\n", m.uuid);
+        assert!(signature(good.as_bytes(), m));
+        for invalid in [
+            good.replace("ext4", "xfs"),
+            good.replace("UUID", "PARTUUID"),
+            good.repeat(2),
+            good.replace("abcd", "ffff"),
+            String::new(),
+        ] {
+            assert!(!signature(invalid.as_bytes(), m));
+        }
+    }
+
+    #[test]
+    fn rejects_hidden_submounts_and_devices_already_used_elsewhere() {
+        let entries = mountinfo::parse(
+            b"1 0 0:1 / / rw - tmpfs tmpfs rw\n2 1 8:4 / /data/files rw - ext4 /dev/test rw\n",
+        )
+        .unwrap();
+        assert!(mountinfo::occupied(&entries, "/data", "8:5"));
+        assert!(mountinfo::occupied(&entries, "/other", "8:4"));
+        assert!(!mountinfo::occupied(&entries, "/dat", "8:5"));
+    }
+}

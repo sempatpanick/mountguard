@@ -1,8 +1,8 @@
 [package]
 name = "mountguard"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
-description = "Monitor Linux mounts and their Docker and systemd dependencies"
+description = "Monitor Linux mounts and dependencies with opt-in storage recovery"
 license = "MIT"
 categories = ["command-line-utilities", "filesystem"]
 

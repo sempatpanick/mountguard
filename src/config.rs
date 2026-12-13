@@ -44,6 +44,28 @@ pub struct Mount {
     pub path: String,
     pub uuid: String,
     pub filesystem: String,
+    #[serde(default)]
+    pub recovery: Recovery,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Recovery {
+    pub enabled: bool,
+    pub max_attempts: u32,
+    pub initial_delay_secs: u64,
+    pub max_delay_secs: u64,
+}
+
+impl Default for Recovery {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_attempts: 3,
+            initial_delay_secs: 5,
+            max_delay_secs: 60,
+        }
+    }
 }
 
 impl Config {
@@ -100,6 +122,19 @@ impl Config {
                 ));
             }
             uuid.make_ascii_lowercase();
+            let recovery = &mount.recovery;
+            if !(1..=10).contains(&recovery.max_attempts)
+                || recovery.initial_delay_secs == 0
+                || recovery.initial_delay_secs > recovery.max_delay_secs
+                || recovery.max_delay_secs > 3600
+            {
+                return Err(format!(
+                    "{name}: require 1–10 attempts and 1 <= initial_delay_secs <= max_delay_secs <= 3600"
+                ));
+            }
+            if recovery.enabled && path == "/" {
+                return Err(format!("{name}: cannot recover the root filesystem"));
+            }
         }
         let mut targets = HashSet::new();
         for service in &config.services {
@@ -127,6 +162,15 @@ impl Config {
                 return Err(format!("{name}: expected unique configured mount names"));
             }
         }
+        for mount in config.mounts.iter().filter(|m| m.recovery.enabled) {
+            if config
+                .mounts
+                .iter()
+                .any(|m| m.name != mount.name && m.uuid == mount.uuid)
+            {
+                return Err(format!("{}: recovery requires a unique UUID", mount.name));
+            }
+        }
         Ok(config)
     }
 }
@@ -135,6 +179,34 @@ impl Config {
 mod tests {
     use super::*;
     const SAMPLE: &str = include_str!("../examples/mountguard.toml");
+
+    #[test]
+    fn recovery_is_explicit_and_bounded() {
+        let input = format!("{SAMPLE}\n[mounts.recovery]\n");
+        assert!(!Config::parse(&input).unwrap().mounts[0].recovery.enabled);
+        let enabled = format!("{input}enabled = true\n");
+        assert_eq!(
+            Config::parse(&enabled).unwrap().mounts[0]
+                .recovery
+                .max_attempts,
+            3
+        );
+        for bad in [
+            "max_attempts = 0",
+            "max_attempts = 11",
+            "initial_delay_secs = 0",
+            "max_delay_secs = 4",
+            "max_delay_secs = 3601",
+            "repair = true",
+        ] {
+            assert!(Config::parse(&format!("{enabled}{bad}")).is_err());
+        }
+        assert!(Config::parse(&enabled.replace("/srv", "/")).is_err());
+        let other = SAMPLE
+            .replace("external-ssd", "other")
+            .replace("/srv", "/other");
+        assert!(Config::parse(&format!("{enabled}{other}")).is_err());
+    }
 
     #[test]
     fn validates_exact_targets_and_mount_references() {

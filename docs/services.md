@@ -62,6 +62,6 @@ Keep the packaged watcher in observation mode. For a separate control process, r
 1. A missing mount or device, wrong filesystem or device, or read-only state triggers one stop attempt per incident. An inspection gap or unknown state alone triggers no action.
 2. MountGuard checks the exact target, rechecks mount metadata and requests a stop only if the target is running. It verifies the stopped state and remembers the Docker ID or systemd unit in memory.
 3. Once every listed mount matches, MountGuard checks the target identity and storage again before starting a previously stopped target. Existing inactive services, replaced containers and unconfirmed stops are never automatically started.
-4. Review action failures manually. A monitor restart loses stop ownership. MountGuard does not replay past actions, repair disks or remount filesystems.
+4. Review action failures manually. A monitor restart loses stop ownership. MountGuard does not replay past actions. Service control alone cannot enable [mount recovery](recovery.md).
 
 Actions run serially and can delay inspections in the control process. Each client command times out after 30 seconds. The manager may continue a pending job. Docker stops use [an unlimited daemon grace period](https://docs.docker.com/reference/cli/docker/container/stop/). Systemd applies each unit's stop policy and can affect dependent units. Metadata checks cannot guarantee working I/O or prevent a state change after verification.

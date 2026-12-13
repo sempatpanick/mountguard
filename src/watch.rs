@@ -1,7 +1,18 @@
 use crate::diagnostics::{Report, State};
-use std::num::NonZeroU32;
+use std::{num::NonZeroU32, time::Duration};
 
 pub type Sample<'a> = Result<Vec<Report<'a>>, String>;
+
+#[derive(Default)]
+pub struct Schedule {
+    pub verify: bool,
+    pub retry_after: Option<Duration>,
+}
+
+pub enum Phase {
+    Inspect,
+    Verify,
+}
 
 pub fn exit_code(reports: &[Report<'_>]) -> u8 {
     u8::from(reports.iter().any(|r| r.state != State::Matched))
@@ -12,15 +23,27 @@ pub fn exit_code(reports: &[Report<'_>]) -> u8 {
 pub fn poll<'a>(
     count: Option<NonZeroU32>,
     mut inspect: impl FnMut() -> Sample<'a>,
-    mut wait: impl FnMut(),
+    mut wait: impl FnMut(Option<Duration>),
     mut emit: impl FnMut(&Sample<'a>) -> Result<(), String>,
+    mut maintain: impl FnMut(&Sample<'a>, Phase) -> Schedule,
 ) -> Result<u8, String> {
     let mut remaining = count.map(NonZeroU32::get);
     let mut previous = None;
     loop {
-        let current = inspect();
+        let mut current = inspect();
         if previous.as_ref() != Some(&current) {
             emit(&current)?;
+        }
+        // Retry deadlines must also run on identical samples. A mount
+        // command's exit status alone can never qualify as recovery.
+        let next = maintain(&current, Phase::Inspect);
+        if next.verify {
+            let verified = inspect();
+            maintain(&verified, Phase::Verify);
+            if verified != current {
+                emit(&verified)?;
+            }
+            current = verified;
         }
         if let Some(n) = &mut remaining {
             *n -= 1;
@@ -29,7 +52,7 @@ pub fn poll<'a>(
             }
         }
         previous = Some(current);
-        wait();
+        wait(next.retry_after);
     }
 }
 
@@ -70,11 +93,12 @@ mod tests {
         let result = poll(
             count,
             || iter.next().unwrap(),
-            || waits += 1,
+            |_| waits += 1,
             |event| {
                 events.push(event.as_deref().map_or(2, exit_code));
                 Ok(())
             },
+            |_, _| Schedule::default(),
         );
         assert_eq!(result, Ok(0));
         assert_eq!(events, [0, 1, 2, 1, 0]);
@@ -94,14 +118,43 @@ mod tests {
                         Err("read failed".into())
                     }
                 },
-                || {},
+                |_| {},
                 |_| {
                     events += 1;
                     Ok(())
                 },
+                |_, _| Schedule::default(),
             );
             assert_eq!(result, Ok(expected));
             assert_eq!(events, 1);
         }
+    }
+
+    #[test]
+    fn maintenance_runs_on_unchanged_samples_and_verifies_the_last_attempt() {
+        let mut states = [State::Missing, State::Missing, State::Matched].into_iter();
+        let mut ticks = 0;
+        let mut events = Vec::new();
+        let code = poll(
+            NonZeroU32::new(2),
+            || sample(states.next().unwrap()),
+            |delay| assert_eq!(delay, Some(Duration::from_secs(3))),
+            |s| {
+                events.push(exit_code(s.as_ref().unwrap()));
+                Ok(())
+            },
+            |_, phase| {
+                if matches!(phase, Phase::Inspect) {
+                    ticks += 1;
+                }
+                Schedule {
+                    verify: ticks == 2,
+                    retry_after: Some(Duration::from_secs(3)),
+                }
+            },
+        );
+        assert_eq!(code, Ok(0));
+        assert_eq!(ticks, 2);
+        assert_eq!(events, [1, 0]);
     }
 }

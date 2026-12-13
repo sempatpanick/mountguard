@@ -23,6 +23,8 @@ Use these example UUIDs only for offline validation.
 - `uuid` must have 8-4-4-4-12 hexadecimal digits. MountGuard converts it to lowercase for lookup under `/dev/disk/by-uuid`. The same filesystem can be checked at multiple paths.
 - `filesystem` must be `ext4` or `xfs`. Each check expects the filesystem root and read-write flags.
 
+An optional [recovery policy](recovery.md) belongs in `[mounts.recovery]` directly after its `[[mounts]]` entry. An enabled policy requires a unique UUID and a non-root target. Configuration validation reports the number of enabled policies as `recoverable` when nonzero. It does not check devices, directories or fstab.
+
 ## JSON
 
 Example from `mountguard check -c config.toml --json` with one missing volume (exit 1).
@@ -76,6 +78,6 @@ History starts with `started` and the initial state of each mount. Later entries
 
 Downtime measures elapsed time from the first observed non-matching state to a verified match. It includes inspection gaps and time spent in other non-matching states. Restarting the watcher resets timing and duplicate suppression. Inspection resumption alone never means a mount recovered.
 
-Discord receives startup and inspection events, initial problems, subsequent state changes and recoveries. Healthy initial mounts stay quiet. Messages include mount names, paths and any dependency labels. Service actions and previews also produce events. No filesystem UUIDs or raw diagnostics are included. Use a channel whose members may see these details.
+Discord receives startup and inspection events, initial problems, subsequent state changes and recoveries. Healthy initial mounts stay quiet. Messages include mount names, paths and any dependency labels. Service actions, recovery attempts and previews also produce events. No filesystem UUIDs or raw diagnostics are included. Use a channel whose members may see these details.
 
 Delivery requires `/usr/bin/curl` with HTTPS support and system CA certificates. The worker requests [Discord confirmation](https://docs.discord.com/developers/resources/webhook#execute-webhook) and allows up to two retries for transient failures. A timeout after delivery can result in duplicates. Up to 64 messages can wait in memory. A full queue drops new alerts. Bounded watches drain the queue on normal exit. Shutdown may lose pending alerts. History is independent of delivery and never replayed. History errors, invalid webhooks and delivery errors go to stderr without changing diagnostic exit codes or the JSON snapshot format.

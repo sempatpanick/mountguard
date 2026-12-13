@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.0 — 2026-12-13
+
+- Added opt-in recovery for missing local ext4 and XFS mounts. The default watcher remains observation-only.
+- Check the target directory, fstab, device identity and filesystem signature before mounting, then verify the result independently.
+- Added per-mount retry budgets, capped exponential backoff, dry runs, history and Discord events.
+- Added an optional systemd recovery unit and disposable filesystem integration tests.
+
 ## 0.4.0 — 2026-12-13
 
 - Added local Docker and systemd dependency discovery across configured mount paths and an optional systemd inventory timer.

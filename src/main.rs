@@ -13,6 +13,8 @@ mod linux;
 mod mountinfo;
 #[cfg(target_os = "linux")]
 mod protection;
+#[cfg(target_os = "linux")]
+mod recovery;
 #[cfg(any(target_os = "linux", test))]
 mod watch;
 
@@ -80,9 +82,12 @@ enum Command {
         /// Read observation-only dependency labels from discover --json
         #[arg(long, env = "MOUNTGUARD_INVENTORY")]
         inventory: Option<PathBuf>,
-        /// Preview protection actions for managed targets without changing them
-        #[arg(long, conflicts_with = "manage_services")]
+        /// Preview service and mount recovery actions without changing them
+        #[arg(long, conflicts_with_all = ["manage_services", "recover"])]
         dry_run: bool,
+        /// Recover explicitly enabled missing mounts using validated fstab entries
+        #[arg(long)]
+        recover: bool,
         /// Allow control of explicitly managed targets
         #[arg(long)]
         manage_services: bool,
@@ -124,8 +129,12 @@ fn run(cli: &Cli) -> Result<u8, String> {
         let count = config.mounts.len();
         let services = config.services.len();
         let managed = config.services.iter().filter(|s| s.manage).count();
+        let recoverable = config.mounts.iter().filter(|m| m.recovery.enabled).count();
         if cli.json {
             let mut result = json!({"valid":true, "mounts":count});
+            if recoverable > 0 {
+                result["recoverable"] = json!(recoverable);
+            }
             if services > 0 {
                 result["services"] = json!(services);
                 result["managed"] = json!(managed);
@@ -133,6 +142,9 @@ fn run(cli: &Cli) -> Result<u8, String> {
             println!("{result}");
         } else {
             println!("Configuration valid ({count} configured)");
+            if recoverable > 0 {
+                println!("{recoverable} mounts eligible for recovery");
+            }
             if services > 0 {
                 println!("{services} service dependencies, {managed} eligible for management");
             }
@@ -190,6 +202,7 @@ fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
         inventory,
         dry_run,
         manage_services,
+        recover,
     } = &cli.command
     {
         if *manage_services && !config.services.iter().any(|s| s.manage) {
@@ -198,10 +211,19 @@ fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
             );
         }
         let mut controller = protection::Controller::default();
+        let _lock = if *recover {
+            if !config.mounts.iter().any(|m| m.recovery.enabled) {
+                return Err("--recover requires at least one enabled mount recovery policy".into());
+            }
+            Some(recovery::lock()?)
+        } else {
+            None
+        };
+        let mut recovery = recovery::Controller::default();
         let mut dependencies = discovery::Inventory::default();
         let mut unavailable = false;
-        let mut events =
-            events::Monitor::new(history_dir.as_deref(), discord_webhook_file.as_deref());
+        let mut tracker = events::Tracker::default();
+        let events = events::Monitor::new(history_dir.as_deref(), discord_webhook_file.as_deref());
         let mut changes = linux::Changes::new();
         return watch::poll(
             *count,
@@ -224,9 +246,12 @@ fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
                 dependencies.annotate(config, &mut reports);
                 Ok(reports)
             },
-            || changes.wait(std::time::Duration::from_secs(interval.get().into())),
+            |retry| {
+                let period = std::time::Duration::from_secs(interval.get().into());
+                changes.wait(retry.map_or(period, |d| d.min(period)));
+            },
             |event| {
-                events.observe(event);
+                events.observe(&mut tracker, event);
                 match event {
                     Ok(reports) => {
                         print_reports(cli, reports);
@@ -238,6 +263,13 @@ fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
                     Err(error) => eprintln!("mountguard: {error}"),
                 }
                 io::stdout().flush().map_err(|e| e.to_string())
+            },
+            |sample, phase| {
+                if *recover || *dry_run {
+                    recovery.update(config, sample, phase, *dry_run, &events)
+                } else {
+                    watch::Schedule::default()
+                }
             },
         );
     }

@@ -100,6 +100,35 @@ fn payload(event: &Event<'_>) -> Option<String> {
             "Mount metadata is available again.".into(),
         ),
         #[cfg(target_os = "linux")]
+        Kind::Recovery {
+            name,
+            path,
+            action,
+            attempt,
+            limit,
+            retry_seconds,
+        } => {
+            let mut body = format!(
+                "**{}** · `{}`\n{action} ({attempt}/{limit})",
+                label(name),
+                label(path)
+            );
+            if let Some(delay) = retry_seconds {
+                body.push_str(&format!(
+                    "\nNext attempt in at least {delay}s if still missing."
+                ));
+            }
+            (
+                "Storage recovery",
+                if action.contains("exhausted") {
+                    RED
+                } else {
+                    AMBER
+                },
+                body,
+            )
+        }
+        #[cfg(target_os = "linux")]
         Kind::Service { target, action } => (
             "Service protection",
             if action.contains("failed") { RED } else { BLUE },
