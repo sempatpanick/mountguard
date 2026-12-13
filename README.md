@@ -11,7 +11,7 @@ external-ssd  /srv  Missing  no mount at this exact path
   observed  -  device=-  mode=-
 ```
 
-**MountGuard monitors local ext4 and XFS volumes in observation-only mode by default.** Mount recovery and service control each require explicit configuration and a command-line flag. MountGuard never unmounts, formats or repairs filesystems. A match describes the metadata at inspection time. The disk can still be unresponsive or disconnect after the check.
+**MountGuard monitors local ext4 and XFS volumes in observation-only mode by default.** Mount recovery and service control each require explicit configuration and a command-line flag. Stale unmounts require a second opt-in and a previously verified identity. MountGuard never forces an unmount, formats or repairs a filesystem. A match describes the metadata at inspection time. The disk can still be unresponsive or disconnect after the check.
 
 ## Try it
 
@@ -47,6 +47,8 @@ Configuration validation works on Windows too. Live diagnostics require Linux wi
 | `check` | Print only issues in text mode |
 | `doctor` | Show expected identity and observed flags and device number |
 | `discover` | List Docker and systemd dependencies for each configured mount |
+| `orphans` | Report suspected Docker and containerd leftovers on the host |
+| `health` | Check configured applications and their required storage |
 | `watch` | Print the first snapshot and subsequent changes |
 
 Use `-c FILE` or `--config FILE` to override `/etc/mountguard/config.toml`. Add `--json` to any command except `init`.
@@ -54,7 +56,7 @@ Use `-c FILE` or `--config FILE` to override `/etc/mountguard/config.toml`. Add 
 | Exit | Meaning |
 | --- | --- |
 | 0 | Command succeeded. For diagnostics, every mount matched. |
-| 1 | At least one mount failed a check or could not be verified. |
+| 1 | A mount or configured health check failed, or the orphan scan found candidates. |
 | 2 | Invalid arguments, bad configuration, unsupported system or unreliable mount table. |
 
 ## Watch for changes
@@ -96,6 +98,10 @@ mountguard -c examples/recovery.toml watch --dry-run --count 1
 ```
 
 The example uses a synthetic UUID. Exit 1 is expected if the target is missing. The normal systemd watcher never enables recovery.
+
+## Recover workloads
+
+Use [advanced recovery](docs/advanced-recovery.md) to persist retry limits, set a manual intervention deadline, check for Docker leftovers, or manage a dedicated systemd target. The [example policy](examples/workloads.toml) uses a generic archive volume. Confirm the application separately with `mountguard health`.
 
 ## Development
 

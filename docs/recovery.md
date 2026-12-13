@@ -1,6 +1,6 @@
 # Recovering a missing filesystem
 
-Recovery is off by default. Use it for a trusted local ext4 or XFS disk that may disappear and later return to an **empty, unmounted directory**. A stale mount whose device has vanished still occupies its path. MountGuard leaves it alone, as it does a read-only, wrong, hidden or ambiguous mount. It never unmounts, forces a remount, formats a disk, runs fsck or resets a USB controller.
+Recovery is off by default. Use it for a trusted local ext4 or XFS disk that may disappear and later return to an **empty, unmounted directory**. A stale mount whose device has vanished still occupies its path. Ordinary recovery leaves it alone. [Optional stale cleanup](advanced-recovery.md) requires a separate flag and policy. Read-only, wrong, hidden and ambiguous mounts are always refused. MountGuard never forces a remount, formats a disk, runs fsck or resets a USB controller.
 
 A read-write mount can replay a journal and change disk contents. Back up important data and investigate unreliable hardware. Keep one recovery manager per target. Leave this feature disabled where another service already manages reconnection.
 
@@ -58,6 +58,6 @@ To stop future attempts, run `sudo systemctl disable --now mountguard-recovery.s
 - The first eligible attempt starts immediately. MountGuard [probes the device directly](https://man7.org/linux/man-pages/man8/blkid.8.html) and requires the exact UUID and type. It rechecks the device, fstab and target before asking the local mount tool to mount read-write with the approved flags. External filesystem helpers are disabled.
 - The watcher inspects again after the attempt, even on the last counted poll. Only verified identity, filesystem and read-write flags produce a match. A successful command alone never reports recovery. The extra verification does not consume another `--count` iteration.
 - Each probe consumes one attempt. Configure 1–10 attempts and delays from 1 to 3600 seconds with the initial delay no greater than the maximum. With the example policy, a failed attempt waits at least 5 seconds, then 10 seconds after the second. The delay doubles up to the cap. Repeated events and inspection gaps do not reset the budget.
-- Exhaustion requires manual investigation. A verified match clears the incident. Budgets are independent per mount and live in memory. Restarting the recovery process resets them, so the optional unit has no automatic restart.
+- Exhaustion requires manual investigation. A verified match clears the incident. The packaged recovery service persists budgets under /var/lib/mountguard-recovery. Foreground commands use memory unless you specify `--state-dir`. Review [checkpoint and escalation behavior](advanced-recovery.md) before changing a live policy.
 
 The checks are sequential. Each external command has a 30-second timeout and a two-second termination grace period. A kernel I/O stall can outlast that timeout. Other processes can change disk or mount state between checks. MountGuard cannot guarantee I/O health, coordinate unrelated recovery tools or detect every storage race.

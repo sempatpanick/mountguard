@@ -2,7 +2,9 @@ use std::str;
 
 #[derive(Debug)]
 pub struct Entry {
-    id: u64,
+    pub id: u64,
+    #[cfg(target_os = "linux")]
+    shared: bool,
     parent: u64,
     path: Vec<u8>,
     pub device: String,
@@ -18,6 +20,19 @@ pub fn occupied(entries: &[Entry], path: &str, device: &str) -> bool {
         entry.device == device
             || std::path::Path::new(std::ffi::OsStr::from_bytes(&entry.path)).starts_with(path)
     })
+}
+
+#[cfg(target_os = "linux")]
+pub fn isolated(entries: &[Entry], target: &Entry) -> bool {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+    let path = Path::new(OsStr::from_bytes(&target.path));
+    !target.shared
+        && entries.iter().any(|e| e.id == target.parent && !e.shared)
+        && !entries.iter().any(|e| {
+            e.id != target.id
+                && (e.device == target.device
+                    || Path::new(OsStr::from_bytes(&e.path)).starts_with(path))
+        })
 }
 
 // Paths in mountinfo are byte strings. Never turn invalid UTF-8 into a match
@@ -66,7 +81,18 @@ fn parse_line(line: &[u8]) -> Option<Entry> {
     }
     let mount_ro = read_only(fields.next()?)?;
     // Optional fields, including propagation tags, precede the separator.
-    fields.find(|&field| field == b"-")?;
+    #[cfg(target_os = "linux")]
+    let mut shared = false;
+    loop {
+        let tag = fields.next()?;
+        if tag == b"-" {
+            break;
+        }
+        #[cfg(target_os = "linux")]
+        if tag.starts_with(b"shared:") {
+            shared = true;
+        }
+    }
     let filesystem = str::from_utf8(fields.next()?).ok()?.to_owned();
     // Docker's nsfs mounts can have symbolic roots like net:[4026531840].
     // Keep their mount points in the tree without treating them as full roots.
@@ -77,6 +103,8 @@ fn parse_line(line: &[u8]) -> Option<Entry> {
     let super_ro = read_only(fields.next()?)?;
     Some(Entry {
         id,
+        #[cfg(target_os = "linux")]
+        shared,
         parent,
         path,
         device,

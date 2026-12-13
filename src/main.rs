@@ -12,9 +12,15 @@ mod linux;
 #[cfg(any(target_os = "linux", test))]
 mod mountinfo;
 #[cfg(target_os = "linux")]
+mod orphans;
+#[cfg(target_os = "linux")]
 mod protection;
 #[cfg(target_os = "linux")]
 mod recovery;
+#[cfg(target_os = "linux")]
+mod stale;
+#[cfg(target_os = "linux")]
+mod state;
 #[cfg(any(target_os = "linux", test))]
 mod watch;
 
@@ -65,6 +71,10 @@ enum Command {
         #[arg(long)]
         systemd: bool,
     },
+    /// Report suspected Docker and containerd leftovers on the host
+    Orphans,
+    /// Verify applications explicitly marked for health checks
+    Health,
     /// Monitor mounts in the foreground and report changes
     Watch {
         /// Maximum seconds between inspections without a mount or device event
@@ -88,6 +98,12 @@ enum Command {
         /// Recover explicitly enabled missing mounts using validated fstab entries
         #[arg(long)]
         recover: bool,
+        /// Permit normal unmount only for specifically enabled stale targets
+        #[arg(long, requires = "recover")]
+        cleanup_stale: bool,
+        /// Existing private root-owned directory for persistent controller state
+        #[arg(long, conflicts_with = "dry_run")]
+        state_dir: Option<PathBuf>,
         /// Allow control of explicitly managed targets
         #[arg(long)]
         manage_services: bool,
@@ -121,6 +137,10 @@ fn run(cli: &Cli) -> Result<u8, String> {
         }
         print!("{}", include_str!("../examples/mountguard.toml"));
         return Ok(0);
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(cli.command, Command::Orphans) {
+        return orphans::report(cli.json);
     }
     let input =
         fs::read_to_string(&cli.config).map_err(|e| format!("{}: {e}", cli.config.display()))?;
@@ -180,6 +200,9 @@ fn snapshot(config: &Config) -> Result<Vec<diagnostics::Report<'_>>, String> {
 #[cfg(target_os = "linux")]
 fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
     use std::io::{self, Write};
+    if matches!(cli.command, Command::Health) {
+        return protection::check(config, &snapshot(config)?, cli.json);
+    }
     if let Command::Discover { docker, systemd } = cli.command {
         let inventory = discovery::discover(config, docker || !systemd, systemd || !docker)?;
         if cli.json {
@@ -203,6 +226,8 @@ fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
         dry_run,
         manage_services,
         recover,
+        state_dir,
+        cleanup_stale,
     } = &cli.command
     {
         if *manage_services && !config.services.iter().any(|s| s.manage) {
@@ -210,22 +235,47 @@ fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
                 "--manage-services requires at least one service with manage = true".into(),
             );
         }
-        let mut controller = protection::Controller::default();
-        let _lock = if *recover {
-            if !config.mounts.iter().any(|m| m.recovery.enabled) {
-                return Err("--recover requires at least one enabled mount recovery policy".into());
-            }
+        if *recover && !config.mounts.iter().any(|m| m.recovery.enabled) {
+            return Err("--recover requires at least one enabled mount recovery policy".into());
+        }
+        if *cleanup_stale
+            && !config
+                .mounts
+                .iter()
+                .any(|m| m.recovery.enabled && m.recovery.cleanup_stale)
+        {
+            return Err("--cleanup-stale requires an enabled cleanup_stale policy".into());
+        }
+        if state_dir.is_some() && !(*recover || *manage_services) {
+            return Err("--state-dir requires --recover or --manage-services".into());
+        }
+        let _lock = if *recover || state_dir.is_some() {
             Some(recovery::lock()?)
         } else {
             None
         };
-        let mut recovery = recovery::Controller::default();
+        let store = state_dir
+            .as_ref()
+            .map(|dir| {
+                state::Store::open(
+                    dir,
+                    config,
+                    &serde_json::to_string(config).map_err(|e| e.to_string())?,
+                )
+            })
+            .transpose()?;
+        let mut controller =
+            protection::Controller::new(store.clone().filter(|_| *manage_services))?;
+        let mut recovery =
+            recovery::Controller::new(config, store.filter(|_| *recover), *cleanup_stale)?;
+        let mut verifier = protection::Verifier::default();
+        let mut ready = true;
         let mut dependencies = discovery::Inventory::default();
         let mut unavailable = false;
         let mut tracker = events::Tracker::default();
         let events = events::Monitor::new(history_dir.as_deref(), discord_webhook_file.as_deref());
         let mut changes = linux::Changes::new();
-        return watch::poll(
+        let code = watch::poll(
             *count,
             || {
                 let mut reports = snapshot(config)?;
@@ -256,7 +306,7 @@ fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
                     Ok(reports) => {
                         print_reports(cli, reports);
                         if *manage_services || *dry_run {
-                            controller.update(config, reports, *dry_run, &events);
+                            controller.update(config, reports, *dry_run, &events)?;
                         }
                     }
                     Err(error) if cli.json => println!("{}", json!({"error":error})),
@@ -265,13 +315,19 @@ fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
                 io::stdout().flush().map_err(|e| e.to_string())
             },
             |sample, phase| {
+                if (*recover || *manage_services)
+                    && let Ok(reports) = sample
+                {
+                    ready = verifier.update(config, reports, &events);
+                }
                 if *recover || *dry_run {
                     recovery.update(config, sample, phase, *dry_run, &events)
                 } else {
-                    watch::Schedule::default()
+                    Ok(watch::Schedule::default())
                 }
             },
-        );
+        )?;
+        return Ok(code.max(u8::from(!ready)));
     }
     let mut reports = snapshot(config)?;
     discovery::Inventory::default().annotate(config, &mut reports);

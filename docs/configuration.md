@@ -23,7 +23,7 @@ Use these example UUIDs only for offline validation.
 - `uuid` must have 8-4-4-4-12 hexadecimal digits. MountGuard converts it to lowercase for lookup under `/dev/disk/by-uuid`. The same filesystem can be checked at multiple paths.
 - `filesystem` must be `ext4` or `xfs`. Each check expects the filesystem root and read-write flags.
 
-An optional [recovery policy](recovery.md) belongs in `[mounts.recovery]` directly after its `[[mounts]]` entry. An enabled policy requires a unique UUID and a non-root target. Configuration validation reports the number of enabled policies as `recoverable` when nonzero. It does not check devices, directories or fstab.
+An optional [recovery policy](recovery.md) belongs in `[mounts.recovery]` directly after its `[[mounts]]` entry. An enabled policy requires a unique UUID and a non-root target. Configuration validation reports the number of enabled policies as `recoverable` when nonzero. It does not check devices, directories or fstab. See [advanced recovery](advanced-recovery.md) for stale cleanup, orphan checks, deadlines, persistent state, groups and application probes.
 
 ## JSON
 

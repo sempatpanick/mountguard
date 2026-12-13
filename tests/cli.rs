@@ -245,3 +245,36 @@ fn recovery_needs_a_policy_and_an_explicit_live_flag() {
         );
     }
 }
+
+#[test]
+fn advanced_recovery_is_opt_in_and_dedicated_to_known_groups() {
+    let sample = "examples/workloads.toml";
+    let args = ["config", "validate", "-c", sample, "--json"];
+    let data: Value = serde_json::from_slice(&run(&args, 0).stdout).unwrap();
+    assert_eq!(data["managed"], 1);
+    for bad in ["--cleanup-stale", "--state-dir=/tmp/state"] {
+        run(
+            &["watch", "-c", sample, "--dry-run", bad, "--count", "1"],
+            2,
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        run(
+            &[
+                "watch",
+                "-c",
+                "examples/recovery.toml",
+                "--recover",
+                "--cleanup-stale",
+                "--count",
+                "1",
+            ],
+            2,
+        );
+        let health = run(&["health", "-c", sample, "--json"], 1);
+        let doc: Value = serde_json::from_slice(&health.stdout).unwrap();
+        assert_eq!(doc["ok"], false);
+        assert_eq!(doc["services"].as_array().unwrap().len(), 2);
+    }
+}

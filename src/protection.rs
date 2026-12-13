@@ -89,6 +89,160 @@ fn inspect(target: &Service) -> Result<Instance, String> {
     Ok(Instance { id, running })
 }
 
+fn group_state(target: &Service, running: bool) -> Result<(), String> {
+    if target.members.is_empty() {
+        return Ok(());
+    }
+    let output = run(
+        Backend::Systemd,
+        &[
+            "show",
+            "--property=Wants,Requires,ConsistsOf",
+            "--",
+            &target.name,
+        ],
+    )?;
+    group_links(target, &output)?;
+    for member in &target.members {
+        let output = run(
+            Backend::Systemd,
+            &["show", "--property=Id,LoadState,ActiveState", "--", member],
+        )?;
+        let fields: HashMap<_, _> = output.lines().filter_map(|l| l.split_once('=')).collect();
+        let expected = if running { "active" } else { "inactive" };
+        if fields.get("Id") != Some(&member.as_str())
+            || fields.get("LoadState") != Some(&"loaded")
+            || fields.get("ActiveState") != Some(&expected)
+        {
+            return Err(format!("{member} is not verified {expected}"));
+        }
+    }
+    Ok(())
+}
+
+fn group_links(target: &Service, output: &str) -> Result<(), String> {
+    let fields: HashMap<_, _> = output.lines().filter_map(|l| l.split_once('=')).collect();
+    let stops: HashSet<_> = fields
+        .get("ConsistsOf")
+        .ok_or("missing group membership")?
+        .split_whitespace()
+        .collect();
+    let starts: HashSet<_> = ["Wants", "Requires"]
+        .iter()
+        .filter_map(|k| fields.get(k))
+        .flat_map(|v| v.split_whitespace())
+        .collect();
+    let expected: HashSet<_> = target.members.iter().map(String::as_str).collect();
+    if stops != expected || starts != expected {
+        return Err("group membership differs from declared start and stop dependencies".into());
+    }
+    Ok(())
+}
+
+fn ready(service: &Service) -> Result<(), String> {
+    let current = inspect(service)?;
+    if !current.running {
+        return Err("inactive".into());
+    }
+    match service.backend {
+        Backend::Systemd => group_state(service, true)?,
+        Backend::Docker => {
+            let health = run(
+                Backend::Docker,
+                &[
+                    "inspect",
+                    "--type",
+                    "container",
+                    "--format",
+                    "{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}",
+                    "--",
+                    &current.id,
+                ],
+            )?;
+            if health.trim() != "healthy" {
+                return Err("Docker health check missing or unhealthy".into());
+            }
+        }
+    }
+    if let Some(port) = service.tcp_port {
+        use std::net::{SocketAddr, TcpStream};
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2))
+            .map_err(|_| "local TCP probe failed")?;
+    }
+    Ok(())
+}
+
+fn verify(service: &Service, reports: &[Report<'_>]) -> Result<(), String> {
+    if health(service, reports) != Health::Verified {
+        return Err("required storage not verified".into());
+    }
+    ready(service)
+}
+
+pub fn check(config: &Config, reports: &[Report<'_>], json: bool) -> Result<u8, String> {
+    let mut results = Vec::new();
+    let mut ok = true;
+    for service in config.services.iter().filter(|s| s.verify) {
+        let result = verify(service, reports);
+        ok &= result.is_ok();
+        let detail = result.err().unwrap_or_else(|| "ready".into());
+        if !json {
+            println!("{}  {detail}", service.label())
+        }
+        results.push(serde_json::json!({"target":service.label(),"detail":detail}));
+    }
+    if results.is_empty() {
+        return Err("health requires at least one service with verify = true".into());
+    }
+    if json {
+        println!("{}", serde_json::json!({"ok":ok,"services":results}))
+    }
+    Ok(u8::from(!ok))
+}
+
+// Check after startup or an outage. Retry failed probes without issuing
+// another start. A health check never conveys authority to control a service.
+#[derive(Default)]
+pub struct Verifier(HashMap<String, bool>);
+impl Verifier {
+    pub fn update(
+        &mut self,
+        config: &Config,
+        reports: &[Report<'_>],
+        events: &Monitor<'_>,
+    ) -> bool {
+        let mut all_ready = true;
+        for service in config.services.iter().filter(|s| s.verify) {
+            let target = service.label();
+            if health(service, reports) != Health::Verified {
+                self.0.remove(&target);
+                all_ready = false;
+                continue;
+            }
+            if self.0.get(&target) == Some(&true) {
+                continue;
+            }
+            let ok = ready(service).is_ok();
+            all_ready &= ok;
+            if self.0.insert(target.clone(), ok) == Some(ok) {
+                continue;
+            }
+            let action = if ok {
+                "health verified"
+            } else {
+                "health check failed, inspect manually"
+            };
+            eprintln!("mountguard: {target}: {action}");
+            events.record(Kind::Service {
+                target: &target,
+                action,
+            });
+        }
+        all_ready
+    }
+}
+
 fn change(
     target: &Service,
     stopped_id: Option<&str>,
@@ -104,6 +258,7 @@ fn change(
     if current.running == start {
         return Ok(None);
     }
+    group_state(target, current.running)?;
     if !recheck() {
         return Err("mount state changed during service check".into());
     }
@@ -121,17 +276,37 @@ fn change(
     if after.id != current.id || after.running != start {
         return Err("target did not reach requested state".into());
     }
+    group_state(target, start)?;
     Ok(Some(current.id))
 }
 
 #[derive(Default)]
 pub struct Controller {
-    // One attempt per incident. Only this process can resume what it stopped.
+    // Only confirmed stops are resumable, optionally across a same-boot restart.
+    store: Option<crate::state::Store>,
+    boot: String,
     attempted: HashSet<String>,
     stopped: HashMap<String, String>,
 }
 
 impl Controller {
+    pub fn new(store: Option<crate::state::Store>) -> Result<Self, String> {
+        let mut ctl = Self::default();
+        if let Some(store) = store {
+            ctl.boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                .map_err(|e| e.to_string())?;
+            let (boot, stopped): (String, HashMap<String, String>) = store.load("services.json")?;
+            if boot == ctl.boot {
+                ctl.attempted.extend(stopped.keys().cloned());
+                ctl.stopped = stopped;
+            } else if !stopped.is_empty() {
+                eprintln!("mountguard: previous boot stops require manual review");
+                store.save("services.json", &(&ctl.boot, &ctl.stopped))?;
+            }
+            ctl.store = Some(store);
+        }
+        Ok(ctl)
+    }
     fn step(
         &mut self,
         target: &Service,
@@ -179,9 +354,19 @@ impl Controller {
         reports: &[Report<'_>],
         dry_run: bool,
         events: &Monitor<'_>,
-    ) {
+    ) -> Result<(), String> {
         for service in &config.services {
-            let result = self.step(service, health(service, reports), dry_run, |id| {
+            let state = health(service, reports);
+            if state == Health::Verified
+                && self.stopped.contains_key(&service.label())
+                && let Some(store) = &self.store
+            {
+                // Consume ownership before requesting a start, even if it fails.
+                let mut remaining = self.stopped.clone();
+                remaining.remove(&service.label());
+                store.save("services.json", &(&self.boot, remaining))?;
+            }
+            let result = self.step(service, state, dry_run, |id| {
                 change(service, id, || {
                     let required = if id.is_some() {
                         Health::Verified
@@ -191,6 +376,11 @@ impl Controller {
                     crate::snapshot(config).is_ok_and(|fresh| health(service, &fresh) == required)
                 })
             });
+            if matches!(result, Ok(Some("stopped")))
+                && let Some(store) = &self.store
+            {
+                store.save("services.json", &(&self.boot, &self.stopped))?;
+            }
             let target = service.label();
             let action = match result {
                 Ok(None) => continue,
@@ -206,6 +396,7 @@ impl Controller {
                 action,
             });
         }
+        Ok(())
     }
 }
 
@@ -219,6 +410,24 @@ mod tests {
             backend: Backend::Docker,
             mounts: vec!["data".into(), "cache".into()],
             manage: true,
+            members: vec![],
+            tcp_port: None,
+            verify: false,
+        }
+    }
+
+    #[test]
+    fn group_members_must_have_both_start_and_stop_links() {
+        let mut s = service();
+        s.members = vec!["api.service".into(), "api.socket".into()];
+        let good = "Wants=api.socket\nRequires=api.service\nConsistsOf=api.service api.socket";
+        assert!(group_links(&s, good).is_ok());
+        for bad in [
+            good.replace("Wants=api.socket", "Wants="),
+            good.replace("ConsistsOf=", "ConsistsOf=extra.service "),
+            good.replace("Requires=", "Other="),
+        ] {
+            assert!(group_links(&s, &bad).is_err());
         }
     }
 

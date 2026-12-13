@@ -1,0 +1,28 @@
+# Dedicated workload target and an independent application check.
+# Replace the UUID, directory, group and member names before use.
+[[mounts]]
+name = "archive"
+path = "/mnt/archive"
+uuid = "12345678-abcd-4321-9876-abcdef123456"
+filesystem = "ext4"
+
+[mounts.recovery]
+enabled = true
+cleanup_stale = false
+check_orphans = true
+escalate_after_secs = 300
+
+[[services]]
+backend = "systemd"
+name = "mountguard-archive.target"
+members = ["archive-api.service", "archive-api.socket"]
+mounts = ["archive"]
+manage = true
+verify = true
+tcp_port = 8080
+
+[[services]]
+backend = "docker"
+name = "archive-index"
+mounts = ["archive"]
+verify = true

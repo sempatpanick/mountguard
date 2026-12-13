@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use std::collections::HashSet;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub mounts: Vec<Mount>,
@@ -9,14 +9,14 @@ pub struct Config {
     pub services: Vec<Service>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Deserialize, serde::Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum Backend {
     Docker,
     Systemd,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Service {
     pub backend: Backend,
@@ -24,6 +24,12 @@ pub struct Service {
     pub mounts: Vec<String>,
     #[serde(default)]
     pub manage: bool,
+    #[serde(default)]
+    pub members: Vec<String>,
+    #[serde(default)]
+    pub verify: bool,
+    #[serde(default)]
+    pub tcp_port: Option<u16>,
 }
 
 impl Service {
@@ -37,7 +43,7 @@ impl Service {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Mount {
     pub name: String,
@@ -48,10 +54,13 @@ pub struct Mount {
     pub recovery: Recovery,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Recovery {
     pub enabled: bool,
+    pub cleanup_stale: bool,
+    pub check_orphans: bool,
+    pub escalate_after_secs: Option<u64>,
     pub max_attempts: u32,
     pub initial_delay_secs: u64,
     pub max_delay_secs: u64,
@@ -61,6 +70,9 @@ impl Default for Recovery {
     fn default() -> Self {
         Self {
             enabled: false,
+            cleanup_stale: false,
+            check_orphans: false,
+            escalate_after_secs: None,
             max_attempts: 3,
             initial_delay_secs: 5,
             max_delay_secs: 60,
@@ -132,14 +144,60 @@ impl Config {
                     "{name}: require 1–10 attempts and 1 <= initial_delay_secs <= max_delay_secs <= 3600"
                 ));
             }
+            if recovery
+                .escalate_after_secs
+                .is_some_and(|secs| !(1..=604800).contains(&secs))
+            {
+                return Err(format!("{name}: escalate_after_secs must be 1–604800"));
+            }
             if recovery.enabled && path == "/" {
                 return Err(format!("{name}: cannot recover the root filesystem"));
             }
         }
         let mut targets = HashSet::new();
+        let mut members = HashSet::new();
         for service in &config.services {
             let name = &service.name;
             let systemd = service.backend == Backend::Systemd;
+            let group = systemd && name.ends_with(".target");
+            if group {
+                if service.members.is_empty() || !name.starts_with("mountguard-") {
+                    return Err(format!(
+                        "{name}: use a dedicated mountguard-*.target with members"
+                    ));
+                }
+                for member in &service.members {
+                    if !member.starts_with(|c: char| c.is_ascii_alphanumeric())
+                        || member.len() > 255
+                        || !member
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-@:".contains(&b))
+                        || ![".service", ".socket", ".mount"]
+                            .iter()
+                            .any(|suffix| member.ends_with(suffix))
+                        || matches!(
+                            member.as_str(),
+                            "mountguard.service" | "mountguard-recovery.service"
+                        )
+                        || !members.insert(member)
+                        || config
+                            .services
+                            .iter()
+                            .any(|s| s.backend == Backend::Systemd && s.manage && &s.name == member)
+                    {
+                        return Err(format!(
+                            "{name}: invalid or overlapping group member {member:?}"
+                        ));
+                    }
+                }
+            } else if !service.members.is_empty() {
+                return Err(format!("{name}: members requires a systemd target"));
+            }
+            if service.tcp_port.is_some() && (!service.verify || service.tcp_port == Some(0)) {
+                return Err(format!(
+                    "{name}: tcp_port requires verify = true and a nonzero port"
+                ));
+            }
             if !name.starts_with(|c: char| c.is_ascii_alphanumeric())
                 || name.len() > 255
                 || !name.bytes().all(|b| {
@@ -147,7 +205,13 @@ impl Config {
                         || b"._-".contains(&b)
                         || (systemd && b"@:".contains(&b))
                 })
-                || (systemd && (!name.ends_with(".service") || name == "mountguard.service"))
+                || (systemd
+                    && !group
+                    && (!name.ends_with(".service")
+                        || matches!(
+                            name.as_str(),
+                            "mountguard.service" | "mountguard-recovery.service"
+                        )))
                 || !targets.insert((service.backend, name))
             {
                 return Err(format!("invalid or duplicate service target {name:?}"));
@@ -230,6 +294,28 @@ mounts = ["external-ssd"]
         assert!(Config::parse(&format!("{good}{entry}")).is_err());
         assert!(Config::parse(&good.replace("[\"external-ssd\"]", "[\"other\"]")).is_err());
         assert!(Config::parse(&good.replace("systemd", "docker")).is_err());
+    }
+
+    #[test]
+    fn advanced_options_are_bounded_and_groups_are_explicit() {
+        let sample = include_str!("../examples/workloads.toml");
+        let cfg = Config::parse(sample).unwrap();
+        assert!(cfg.mounts[0].recovery.check_orphans);
+        assert_eq!(cfg.services[0].tcp_port, Some(8080));
+        for (from, to) in [
+            ("= 300", "= 0"),
+            ("= 300", "= 604801"),
+            ("= 8080", "= 0"),
+            ("verify = true", "verify = false"),
+            ("mountguard-archive.target", "shutdown.target"),
+            ("archive-api.socket", "archive-api.service"),
+            ("archive-api.socket", "bad.target"),
+            ("archive-api.socket", "mountguard-recovery.service"),
+            ("archive-api.service", "*.service"),
+            ("mountguard-archive.target", "regular.service"),
+        ] {
+            assert!(Config::parse(&sample.replace(from, to)).is_err(), "{to}");
+        }
     }
 
     #[test]

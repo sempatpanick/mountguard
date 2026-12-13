@@ -2,7 +2,8 @@ use crate::{
     config::{Config, Mount, Recovery},
     diagnostics::{Identity, Report, State},
     events::{Kind, Monitor},
-    linux, mountinfo,
+    linux, mountinfo, stale,
+    state::Store,
     watch::{Phase, Sample, Schedule},
 };
 use std::{
@@ -35,6 +36,10 @@ pub fn lock() -> Result<File, String> {
 #[derive(Default)]
 pub struct Controller {
     incidents: HashMap<String, Incident>,
+    witnesses: HashMap<String, stale::Witness>,
+    store: Option<Store>,
+    saved: HashMap<String, Saved>,
+    cleanup: bool,
 }
 
 #[derive(Default)]
@@ -96,7 +101,67 @@ fn sooner(schedule: &mut Schedule, delay: Duration) {
     schedule.retry_after = Some(schedule.retry_after.map_or(delay, |d| d.min(delay)));
 }
 
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Saved {
+    attempts: u32,
+    since: u64,
+    paused: bool,
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 impl Controller {
+    pub fn new(config: &Config, store: Option<Store>, cleanup: bool) -> Result<Self, String> {
+        let mut ctl = Self {
+            store,
+            cleanup,
+            ..Self::default()
+        };
+        if let Some(store) = &ctl.store {
+            ctl.saved = store.load("recovery.json")?;
+            for (name, s) in &ctl.saved {
+                let m = config
+                    .mounts
+                    .iter()
+                    .find(|m| m.name == *name && m.recovery.enabled)
+                    .ok_or("unknown mount in recovery state")?;
+                let p = &m.recovery;
+                if s.attempts > p.max_attempts || s.since == 0 {
+                    return Err("invalid recovery counters".into());
+                }
+                // A restart can extend a delay but must never shorten it.
+                let next = if s.attempts > 0 && s.attempts < p.max_attempts {
+                    let delay = (p.initial_delay_secs << (s.attempts - 1)).min(p.max_delay_secs);
+                    Some(Instant::now() + Duration::from_secs(delay))
+                } else {
+                    None
+                };
+                ctl.incidents.insert(
+                    name.clone(),
+                    Incident {
+                        attempts: s.attempts,
+                        next,
+                        blocked: None,
+                    },
+                );
+            }
+        }
+        Ok(ctl)
+    }
+
+    fn checkpoint(&self) -> Result<(), String> {
+        if let Some(store) = &self.store {
+            store.save("recovery.json", &self.saved)?
+        }
+        Ok(())
+    }
+
     pub fn update(
         &mut self,
         config: &Config,
@@ -104,36 +169,130 @@ impl Controller {
         phase: Phase,
         dry: bool,
         events: &Monitor<'_>,
-    ) -> Schedule {
+    ) -> Result<Schedule, String> {
         let mut schedule = Schedule::default();
-        let Ok(reports) = sample else { return schedule };
-        self.verified(config, reports, events);
+        let Ok(reports) = sample else {
+            return Ok(schedule);
+        };
+        self.verified(config, reports, events)?;
         if matches!(phase, Phase::Verify) {
-            return schedule;
+            return Ok(schedule);
         }
         for (mount, report) in config.mounts.iter().zip(reports) {
-            if !mount.recovery.enabled {
+            let policy = &mount.recovery;
+            if !policy.enabled || report.state == State::Matched {
+                continue;
+            }
+            let name = &mount.name;
+            if !self.saved.contains_key(name) {
+                self.saved.insert(
+                    name.clone(),
+                    Saved {
+                        since: now_secs(),
+                        ..Default::default()
+                    },
+                );
+                self.checkpoint()?;
+            }
+            let saved = self.saved.get_mut(name).unwrap();
+            let incident = self.incidents.entry(name.clone()).or_default();
+            if saved.paused
+                || policy
+                    .escalate_after_secs
+                    .is_some_and(|secs| now_secs().saturating_sub(saved.since) >= secs)
+            {
+                let action = "recovery paused, inspect manually";
+                if incident.blocked.replace(action) != Some(action) {
+                    saved.paused = true;
+                    announce(events, mount, incident.attempts, action, None);
+                    self.checkpoint()?;
+                }
+                continue;
+            }
+            if incident.attempts >= policy.max_attempts {
+                continue;
+            }
+            if report.state == State::DeviceMissing && policy.cleanup_stale {
+                let result = if !self.cleanup && !dry {
+                    Err("stale cleanup requires --cleanup-stale, inspect manually")
+                } else {
+                    check_orphans(policy, dry).and_then(|_| {
+                        let fstab =
+                            fs::read_to_string("/etc/fstab").map_err(|_| "cannot inspect fstab")?;
+                        options(&fstab, mount)?;
+                        stale::cleanup(mount, self.witnesses.get(name), dry)
+                    })
+                };
+                let action = match result {
+                    Ok(action) => {
+                        schedule.verify = !dry;
+                        action
+                    }
+                    Err(reason) => reason,
+                };
+                if incident.blocked.replace(action) != Some(action) {
+                    announce(events, mount, incident.attempts, action, None)
+                }
+                // Never keep trying to detach a busy or ambiguous filesystem.
+                if !dry {
+                    self.witnesses.remove(name);
+                    if result.is_err() {
+                        saved.paused = true;
+                        self.checkpoint()?;
+                    }
+                }
                 continue;
             }
             if report.state != State::Missing {
+                let action = "unverified or occupied mount, inspect manually";
+                if incident.blocked.replace(action) != Some(action) {
+                    announce(events, mount, incident.attempts, action, None)
+                }
                 continue;
             }
-            let incident = self.incidents.entry(mount.name.clone()).or_default();
-            let result = incident.step(&mount.recovery, Instant::now(), &mut schedule, || {
-                recover(config, mount, reports, dry).unwrap_or_else(Outcome::Blocked)
+            self.witnesses.remove(name);
+            let mut write_error = None;
+            let result = incident.step(policy, Instant::now(), &mut schedule, || {
+                recover(config, mount, reports, dry, || {
+                    // Reserve before probing. A crash cannot restore a spent attempt.
+                    self.saved.get_mut(name).unwrap().attempts += 1;
+                    if let Some(store) = &self.store
+                        && let Err(e) = store.save("recovery.json", &self.saved)
+                    {
+                        write_error = Some(e);
+                        return Err("cannot save recovery state, inspect manually");
+                    }
+                    Ok(())
+                })
+                .unwrap_or_else(Outcome::Blocked)
             });
+            if let Some(error) = write_error {
+                return Err(error);
+            }
             if let Some((action, delay)) = result {
                 announce(events, mount, incident.attempts, action, delay);
             }
         }
-        schedule
+        Ok(schedule)
     }
 
-    // Called after a fresh inspection, including the post-command verification.
-    fn verified(&mut self, config: &Config, reports: &[Report<'_>], events: &Monitor<'_>) {
+    fn verified(
+        &mut self,
+        config: &Config,
+        reports: &[Report<'_>],
+        events: &Monitor<'_>,
+    ) -> Result<(), String> {
+        let mut changed = false;
         for (mount, report) in config.mounts.iter().zip(reports) {
             if report.state == State::Matched {
                 self.incidents.remove(&mount.name);
+                changed |= self.saved.remove(&mount.name).is_some();
+                if mount.recovery.enabled && mount.recovery.cleanup_stale {
+                    self.witnesses.remove(&mount.name);
+                    if let Some(w) = stale::witness(mount) {
+                        self.witnesses.insert(mount.name.clone(), w);
+                    }
+                }
             } else if let Some(state) = self.incidents.get_mut(&mount.name)
                 && state.attempts == mount.recovery.max_attempts
                 && state.blocked.is_none()
@@ -143,7 +302,23 @@ impl Controller {
                 announce(events, mount, state.attempts, action, None);
             }
         }
+        if changed {
+            self.checkpoint()?
+        }
+        Ok(())
     }
+}
+
+fn check_orphans(policy: &Recovery, dry: bool) -> Result<(), &'static str> {
+    if !dry
+        && policy.check_orphans
+        && !crate::orphans::scan()
+            .map_err(|_| "runtime inspection failed")?
+            .is_empty()
+    {
+        return Err("suspected Docker or containerd orphans, inspect manually");
+    }
+    Ok(())
 }
 
 fn announce(
@@ -316,6 +491,7 @@ fn recover(
     mount: &Mount,
     reports: &[Report<'_>],
     dry: bool,
+    reserve: impl FnOnce() -> Result<(), &'static str>,
 ) -> Result<Outcome, &'static str> {
     let (source, number) = device(mount)?;
     let fstab = fs::read_to_string("/etc/fstab").map_err(|_| "cannot read /etc/fstab")?;
@@ -326,6 +502,8 @@ fn recover(
             "would probe UUID and filesystem before mounting",
         ));
     }
+    check_orphans(&mount.recovery, dry)?;
+    reserve()?;
     let probe = tool("/usr/sbin/blkid")
         .args(["-p", "-o", "export", "-s", "UUID", "-s", "TYPE"])
         .arg(&source)
@@ -385,6 +563,7 @@ mod tests {
             max_attempts: 5,
             initial_delay_secs: 2,
             max_delay_secs: 7,
+            ..Recovery::default()
         };
         let mut state = Incident::default();
         let mut now = Instant::now();
@@ -451,7 +630,8 @@ mod tests {
             Phase::Inspect,
             false,
             &monitor,
-        );
+        )
+        .unwrap();
         for state in [
             State::Missing,
             State::ReadOnly,
@@ -461,11 +641,12 @@ mod tests {
             State::Unknown,
         ] {
             report.state = state;
-            ctl.verified(&cfg, std::slice::from_ref(&report), &monitor);
+            ctl.verified(&cfg, std::slice::from_ref(&report), &monitor)
+                .unwrap();
             assert_eq!(ctl.incidents["archive"].attempts, 3);
         }
         report.state = State::Matched;
-        ctl.verified(&cfg, &[report], &monitor);
+        ctl.verified(&cfg, &[report], &monitor).unwrap();
         assert!(!ctl.incidents.contains_key("archive"));
         assert_eq!(ctl.incidents["other"].attempts, 3);
     }

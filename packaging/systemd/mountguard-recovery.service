@@ -8,8 +8,8 @@ User=root
 StateDirectory=mountguard-recovery
 StateDirectoryMode=0700
 ExecStartPre=/usr/local/bin/mountguard config validate
-ExecStart=/usr/local/bin/mountguard watch --recover --history-dir /var/lib/mountguard-recovery
-# Restarting resets the per-process retry budget.
+ExecStart=/usr/local/bin/mountguard watch --recover --state-dir /var/lib/mountguard-recovery --history-dir /var/lib/mountguard-recovery
+# Leave state errors and failed prerequisites visible to the operator.
 Restart=no
 # Mount operations must be visible in the host mount namespace.
 NoNewPrivileges=yes

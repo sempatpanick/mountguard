@@ -62,7 +62,25 @@ expect_missing --recover --interval 1 --count 4 --history-dir history
 test "$(grep -c 'mount refused' log)" = 2
 test "$(grep -c 'exhausted' log)" = 1
 grep -q '"retry_seconds":1' history/events.jsonl
+# An exhausted budget and a manual escalation survive a process restart.
+mkdir -m 700 state pause
+expect_missing --recover --state-dir "$dir/state" --interval 1 --count 4
+grep -q exhausted log
+expect_missing --recover --state-dir "$dir/state" --count 1
+grep -q exhausted log
+if grep -q 'mount refused' log; then exit 1; fi
+echo 'escalate_after_secs=1' >> config
+unlink "/dev/disk/by-uuid/$other"
+expect_missing --recover --state-dir "$dir/pause" --interval 1 --count 3
+grep -q 'recovery paused' log
+ln -s "$loop" "/dev/disk/by-uuid/$other"
+expect_missing --recover --state-dir "$dir/pause" --count 1
+grep -q 'recovery paused' log
 setup "$uuid"
+rc=0
+"$mg" -c config watch --recover --state-dir "$dir/state" --count 1 >out 2>&1 || rc=$?
+test "$rc" = 2
+grep -q 'policy or version changed' out
 ln -s "$loop" "/dev/disk/by-uuid/$uuid"
 expect_missing --count 1
 test ! -s log
@@ -96,5 +114,121 @@ findmnt -n --mountpoint "$target" -o OPTIONS | grep -qw nodev
 "$mg" -c config watch --recover --count 1 --json >report 2>log
 test ! -s log
 test "$(grep -c 'mount command completed' history/events.jsonl)" = 1
+# Hide sysfs entries inside this private namespace only, without removing a
+# real device. A live watcher must have witnessed the mount before cleanup.
+echo 'cleanup_stale=true' >> config
+mkdir empty
+simulate_loss() {
+    "$mg" -c config watch --recover --cleanup-stale --interval 5 --count 2 --json >report 2>log &
+    watcher=$!
+    for _ in {1..50}; do
+        if grep -q '"state":"matched"' report; then break; fi
+        sleep 0.1
+    done
+    grep -q '"state":"matched"' report
+    sleep 0.3
+    mount --bind "$dir/empty" /sys/dev/block
+    rc=0
+    wait "$watcher" || rc=$?
+    cat log
+    test "$rc" = 1
+    grep -q 'device_missing' report
+}
+exec 8<"$target"
+simulate_loss
+grep -q 'failed or busy' log
+mountpoint -q "$target"
+exec 8<&-
+rc=0
+"$mg" -c config watch --recover --cleanup-stale --count 1 >out 2>log || rc=$?
+test "$rc" = 1
+grep -q 'no prior verified' log
+mountpoint -q "$target"
+umount /sys/dev/block
+simulate_loss
+grep -q 'normal stale unmount completed' log
+grep -q '"state":"missing"' report
+if mountpoint -q "$target"; then exit 1; fi
+umount /sys/dev/block
+"$mg" -c config watch --recover --count 1 --json >report
+grep -q '"state":"matched"' report
+# Run management tests with private command stubs. Neither real systemctl nor
+# Docker is reachable at the absolute executable paths inside the test.
+mkdir -m 700 tools service-state
+cp /bin/bash tools/bash
+cp /usr/bin/timeout tools/timeout
+cat >tools/systemctl <<'MOCK'
+#!/usr/bin/bash
+set -eu
+unit="${!#}"
+case "$*" in
+    *Wants,Requires,ConsistsOf*)
+        echo 'Wants=app.service app.socket'
+        echo 'Requires='
+        echo 'ConsistsOf=app.service app.socket' ;;
+    *Id,LoadState,ActiveState*)
+        echo "Id=$unit"
+        echo 'LoadState=loaded'
+        echo "ActiveState=$(<unit-state)" ;;
+    *' stop -- mountguard-test.target')
+        echo stop >> actions
+        echo inactive > unit-state ;;
+    *' start -- mountguard-test.target')
+        echo start >> actions
+        echo active > unit-state ;;
+    *) exit 3 ;;
+esac
+MOCK
+cat >tools/docker <<'MOCK'
+#!/usr/bin/bash
+set -eu
+case "$*" in
+    *State.Health*) echo "$(<docker-health)" ;;
+    *State.Status*) printf '%064d /test running\n' 1 ;;
+    *) exit 4 ;;
+esac
+MOCK
+chmod 755 tools/*
+cat >> config <<'CONFIG'
+[[services]]
+backend = "systemd"
+name = "mountguard-test.target"
+members = ["app.service", "app.socket"]
+mounts = ["test"]
+manage = true
+verify = true
+[[services]]
+backend = "docker"
+name = "test"
+mounts = ["test"]
+verify = true
+CONFIG
+mock_watch() {
+    unshare --mount --propagation private bash -seu -- "$mg" "$dir" "$1" <<'MOCK_WATCH'
+if test "$3" = absent; then mount --bind "$2/empty" /sys/dev/block; fi
+mount --bind "$2/tools" /usr/bin
+test /usr/bin/systemctl -ef "$2/tools/systemctl"
+test /usr/bin/docker -ef "$2/tools/docker"
+exec "$1" -c config watch --manage-services --count 1 --state-dir "$2/service-state" --history-dir history
+MOCK_WATCH
+}
+echo active > unit-state
+echo unhealthy > docker-health
+# A fresh process must resume a confirmed stop only once, and must still
+# fail its application check even when the storage is already healthy.
+rc=0
+mock_watch absent || rc=$?
+test "$rc" = 1
+test "$(cat unit-state)" = inactive
+rc=0
+mock_watch present || rc=$?
+test "$rc" = 1
+test "$(cat unit-state)" = active
+grep -q 'health check failed' history/events.jsonl
+echo healthy > docker-health
+mock_watch present
+test "$(cat actions)" = "$(printf 'stop\nstart')"
+grep -q '"target":"docker:test","action":"health verified"' history/events.jsonl
+echo "Isolated workload recovery checks passed"
 echo "Disposable $filesystem recovery checks passed"
 TEST

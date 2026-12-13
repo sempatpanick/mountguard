@@ -120,7 +120,7 @@ fn payload(event: &Event<'_>) -> Option<String> {
             }
             (
                 "Storage recovery",
-                if action.contains("exhausted") {
+                if action.contains("exhausted") || action.contains("inspect manually") {
                     RED
                 } else {
                     AMBER

@@ -25,7 +25,7 @@ pub fn poll<'a>(
     mut inspect: impl FnMut() -> Sample<'a>,
     mut wait: impl FnMut(Option<Duration>),
     mut emit: impl FnMut(&Sample<'a>) -> Result<(), String>,
-    mut maintain: impl FnMut(&Sample<'a>, Phase) -> Schedule,
+    mut maintain: impl FnMut(&Sample<'a>, Phase) -> Result<Schedule, String>,
 ) -> Result<u8, String> {
     let mut remaining = count.map(NonZeroU32::get);
     let mut previous = None;
@@ -36,13 +36,13 @@ pub fn poll<'a>(
         }
         // Retry deadlines must also run on identical samples. A mount
         // command's exit status alone can never qualify as recovery.
-        let next = maintain(&current, Phase::Inspect);
+        let next = maintain(&current, Phase::Inspect)?;
         if next.verify {
             let verified = inspect();
-            maintain(&verified, Phase::Verify);
             if verified != current {
                 emit(&verified)?;
             }
+            maintain(&verified, Phase::Verify)?;
             current = verified;
         }
         if let Some(n) = &mut remaining {
@@ -98,7 +98,7 @@ mod tests {
                 events.push(event.as_deref().map_or(2, exit_code));
                 Ok(())
             },
-            |_, _| Schedule::default(),
+            |_, _| Ok(Schedule::default()),
         );
         assert_eq!(result, Ok(0));
         assert_eq!(events, [0, 1, 2, 1, 0]);
@@ -123,7 +123,7 @@ mod tests {
                     events += 1;
                     Ok(())
                 },
-                |_, _| Schedule::default(),
+                |_, _| Ok(Schedule::default()),
             );
             assert_eq!(result, Ok(expected));
             assert_eq!(events, 1);
@@ -147,10 +147,10 @@ mod tests {
                 if matches!(phase, Phase::Inspect) {
                     ticks += 1;
                 }
-                Schedule {
+                Ok(Schedule {
                     verify: ticks == 2,
                     retry_after: Some(Duration::from_secs(3)),
-                }
+                })
             },
         );
         assert_eq!(code, Ok(0));

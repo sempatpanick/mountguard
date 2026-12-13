@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.0 — 2026-12-13
+
+- Added separately authorized normal unmounts for previously verified, isolated stale mounts. Busy or ambiguous targets require manual intervention.
+- Added a read-only Docker and containerd orphan scan and an optional recovery check.
+- Added dedicated systemd workload groups, application health checks and configurable escalation deadlines.
+- Added private checkpoints for retry budgets, manual pauses and confirmed service stops. The optional recovery unit now persists recovery state.
+- Expanded isolated ext4 and XFS tests to cover stale devices, busy mounts, controller restarts and simulated workload recovery.
+
 ## 0.5.0 — 2026-12-13
 
 - Added opt-in recovery for missing local ext4 and XFS mounts. The default watcher remains observation-only.
