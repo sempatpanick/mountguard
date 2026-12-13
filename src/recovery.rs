@@ -36,6 +36,7 @@ pub fn lock() -> Result<File, String> {
 #[derive(Default)]
 pub struct Controller {
     incidents: HashMap<String, Incident>,
+    last_devices: HashMap<String, String>,
     witnesses: HashMap<String, stale::Witness>,
     store: Option<Store>,
     saved: HashMap<String, Saved>,
@@ -107,6 +108,8 @@ struct Saved {
     attempts: u32,
     since: u64,
     paused: bool,
+    #[serde(default)]
+    previous_device: Option<String>,
 }
 
 fn now_secs() -> u64 {
@@ -189,6 +192,11 @@ impl Controller {
                     name.clone(),
                     Saved {
                         since: now_secs(),
+                        previous_device: self
+                            .last_devices
+                            .get(name)
+                            .cloned()
+                            .or_else(|| report.device.clone()),
                         ..Default::default()
                     },
                 );
@@ -210,6 +218,13 @@ impl Controller {
                 continue;
             }
             if incident.attempts >= policy.max_attempts {
+                continue;
+            }
+            if policy.wait_for_release && report.state == State::DeviceMissing {
+                let action = "waiting for host to release stale mount, propagation unchanged";
+                if incident.blocked.replace(action) != Some(action) {
+                    announce(events, mount, incident.attempts, action, None)
+                }
                 continue;
             }
             if report.state == State::DeviceMissing && policy.cleanup_stale {
@@ -251,19 +266,27 @@ impl Controller {
                 continue;
             }
             self.witnesses.remove(name);
+            let previous_device = saved.previous_device.clone();
             let mut write_error = None;
             let result = incident.step(policy, Instant::now(), &mut schedule, || {
-                recover(config, mount, reports, dry, || {
-                    // Reserve before probing. A crash cannot restore a spent attempt.
-                    self.saved.get_mut(name).unwrap().attempts += 1;
-                    if let Some(store) = &self.store
-                        && let Err(e) = store.save("recovery.json", &self.saved)
-                    {
-                        write_error = Some(e);
-                        return Err("cannot save recovery state, inspect manually");
-                    }
-                    Ok(())
-                })
+                recover(
+                    config,
+                    mount,
+                    reports,
+                    dry,
+                    previous_device.as_deref(),
+                    || {
+                        // Reserve before probing. A crash cannot restore a spent attempt.
+                        self.saved.get_mut(name).unwrap().attempts += 1;
+                        if let Some(store) = &self.store
+                            && let Err(e) = store.save("recovery.json", &self.saved)
+                        {
+                            write_error = Some(e);
+                            return Err("cannot save recovery state, inspect manually");
+                        }
+                        Ok(())
+                    },
+                )
                 .unwrap_or_else(Outcome::Blocked)
             });
             if let Some(error) = write_error {
@@ -285,6 +308,11 @@ impl Controller {
         let mut changed = false;
         for (mount, report) in config.mounts.iter().zip(reports) {
             if report.state == State::Matched {
+                if mount.recovery.wait_for_release
+                    && let Some(device) = &report.device
+                {
+                    self.last_devices.insert(mount.name.clone(), device.clone());
+                }
                 self.incidents.remove(&mount.name);
                 changed |= self.saved.remove(&mount.name).is_some();
                 if mount.recovery.enabled && mount.recovery.cleanup_stale {
@@ -342,7 +370,7 @@ fn announce(
 
 // Accept only a unique local UUID row and ordinary mount flags. Do not
 // delegate fstab lookup, device selection or helper execution to mount.
-fn options<'a>(fstab: &'a str, mount: &Mount) -> Result<&'a str, &'static str> {
+pub fn options<'a>(fstab: &'a str, mount: &Mount) -> Result<&'a str, &'static str> {
     let mut found = None;
     for line in fstab
         .lines()
@@ -486,13 +514,50 @@ fn signature(data: &[u8], mount: &Mount) -> bool {
     uuid == Some(&mount.uuid) && filesystem == Some(&mount.filesystem)
 }
 
+// Host-owned release leaves propagation untouched. Never mount over old
+// references even if the returning device has a different major:minor.
+fn released(
+    config: &Config,
+    mount: &Mount,
+    old: Option<&str>,
+    dry: bool,
+) -> Result<(), &'static str> {
+    let table = linux::table().map_err(|_| "mount table unavailable")?;
+    let entries = mountinfo::parse(&table).map_err(|_| "invalid mount table")?;
+    if let Some(device) = old
+        && mountinfo::occupied(&entries, &mount.path, device)
+    {
+        return Err("previous device or submount still present");
+    }
+    if dry {
+        return Ok(());
+    }
+    for group in config
+        .services
+        .iter()
+        .filter(|s| s.resume_after_loss && s.mounts.contains(&mount.name))
+    {
+        crate::handoff::inactive(config, group).map_err(|_| "waiting for systemd group release")?;
+    }
+    let refs = crate::references::scan(&entries, old.into_iter())
+        .map_err(|_| "process reference scan failed")?;
+    if refs.incomplete > 0 || !refs.items.is_empty() {
+        return Err("old disk references or incomplete process scan, inspect manually");
+    }
+    Ok(())
+}
+
 fn recover(
     config: &Config,
     mount: &Mount,
     reports: &[Report<'_>],
     dry: bool,
+    previous_device: Option<&str>,
     reserve: impl FnOnce() -> Result<(), &'static str>,
 ) -> Result<Outcome, &'static str> {
+    if mount.recovery.wait_for_release {
+        released(config, mount, previous_device, dry)?;
+    }
     let (source, number) = device(mount)?;
     let fstab = fs::read_to_string("/etc/fstab").map_err(|_| "cannot read /etc/fstab")?;
     let flags = options(&fstab, mount)?;
@@ -524,6 +589,9 @@ fn recover(
     }
     if let Err(reason) = safe_target(mount, &number, &fresh) {
         return Ok(Outcome::Attempted(reason));
+    }
+    if mount.recovery.wait_for_release && released(config, mount, previous_device, false).is_err() {
+        return Ok(Outcome::Attempted("host release changed, mount refused"));
     }
     let result = tool("/usr/bin/mount")
         .args([

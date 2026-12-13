@@ -141,7 +141,7 @@ fn containers(inv: &mut Inventory, root: &str, records: &str) -> Result<(), Stri
 
 // A slash separates path components in a filename, a dash separates
 // components in a mount unit. Literal dashes are escaped as \x2d.
-fn mount_path(unit: &str) -> Option<String> {
+pub fn mount_path(unit: &str) -> Option<String> {
     let stem = unit.trim_matches('"').strip_suffix(".mount")?;
     if stem == "-" {
         return Some("/".into());

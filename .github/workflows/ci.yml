@@ -37,4 +37,6 @@ jobs:
           sudo bash tests/recovery-loop.sh target/release/mountguard xfs
       - name: Verify a dedicated systemd group on the disposable runner
         if: matrix.os == 'ubuntu-24.04'
-        run: sudo bash tests/systemd-group.sh target/release/mountguard --disposable-vm
+        run: |
+          sudo bash tests/systemd-group.sh target/release/mountguard --disposable-vm
+          sudo bash tests/systemd-handoff.sh target/release/mountguard --disposable-vm

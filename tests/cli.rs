@@ -23,6 +23,24 @@ fn init_prints_the_documented_example() {
 }
 
 #[test]
+fn migration_policy_and_audit_arguments() {
+    let policy = "examples/migration.toml";
+    let out = run(&["config", "validate", "-c", policy, "--json"], 0);
+    let summary: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(summary["managed"], 1);
+    run(&["audit", "--recover", "-c", policy], 2);
+    #[cfg(target_os = "linux")]
+    {
+        run(&["audit", "-c", policy, "--conflict-unit", "*.timer"], 2);
+        let out = run(&["audit", "-c", "tests/fixtures/missing.toml", "--json"], 1);
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["result"], "blocked");
+        assert_eq!(report["mounts"][0]["state"], "missing");
+        assert!(report["references"]["items"].is_array());
+    }
+}
+
+#[test]
 fn config_validation_is_portable() {
     let output = run(&["config", "validate", "-c", SAMPLE, "--json"], 0);
     assert_eq!(

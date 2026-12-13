@@ -89,7 +89,7 @@ fn inspect(target: &Service) -> Result<Instance, String> {
     Ok(Instance { id, running })
 }
 
-fn group_state(target: &Service, running: bool) -> Result<(), String> {
+pub fn group_state(target: &Service, running: bool) -> Result<(), String> {
     if target.members.is_empty() {
         return Ok(());
     }
@@ -97,7 +97,11 @@ fn group_state(target: &Service, running: bool) -> Result<(), String> {
         Backend::Systemd,
         &[
             "show",
-            "--property=Wants,Requires,ConsistsOf",
+            if target.custom_target {
+                "--property=Wants,Requires,ConsistsOf,FragmentPath"
+            } else {
+                "--property=Wants,Requires,ConsistsOf"
+            },
             "--",
             &target.name,
         ],
@@ -122,6 +126,19 @@ fn group_state(target: &Service, running: bool) -> Result<(), String> {
 
 fn group_links(target: &Service, output: &str) -> Result<(), String> {
     let fields: HashMap<_, _> = output.lines().filter_map(|l| l.split_once('=')).collect();
+    if target.custom_target {
+        let local = ["/etc/systemd/system", "/run/systemd/system"]
+            .iter()
+            .any(|dir| {
+                fields.get("FragmentPath").copied()
+                    == Some(format!("{dir}/{}", target.name).as_str())
+            });
+        if !local {
+            return Err(
+                "custom target must be an exact local unit in /etc/systemd/system or /run/systemd/system".into(),
+            );
+        }
+    }
     let stops: HashSet<_> = fields
         .get("ConsistsOf")
         .ok_or("missing group membership")?
@@ -137,6 +154,13 @@ fn group_links(target: &Service, output: &str) -> Result<(), String> {
         return Err("group membership differs from declared start and stop dependencies".into());
     }
     Ok(())
+}
+
+pub fn audit_group(service: &Service) -> Result<(), String> {
+    if !inspect(service)?.running {
+        return Err("systemd workload is not active".into());
+    }
+    group_state(service, true)
 }
 
 fn ready(service: &Service) -> Result<(), String> {
@@ -282,6 +306,8 @@ fn change(
 
 #[derive(Default)]
 pub struct Controller {
+    pub evidence: crate::handoff::Evidence,
+    pending: HashSet<String>,
     // Only confirmed stops are resumable, optionally across a same-boot restart.
     store: Option<crate::state::Store>,
     boot: String,
@@ -357,6 +383,50 @@ impl Controller {
     ) -> Result<(), String> {
         for service in &config.services {
             let state = health(service, reports);
+            let label = service.label();
+            if service.resume_after_loss && !self.stopped.contains_key(&label) {
+                if dry_run {
+                    if state == Health::Failed && self.pending.insert(label.clone()) {
+                        eprintln!(
+                            "mountguard: {label}: would wait for a previously active systemd group to stop"
+                        );
+                    }
+                    if state == Health::Verified {
+                        self.pending.remove(&label);
+                    }
+                    continue;
+                }
+                match self.evidence.observe(config, service, reports) {
+                    Ok(Some(stamp)) => {
+                        self.stopped.insert(label.clone(), stamp.to_string());
+                        if let Some(store) = &self.store {
+                            store.save("services.json", &(&self.boot, &self.stopped))?;
+                        }
+                        self.pending.remove(&label);
+                        let action = "observed systemd stop during storage loss";
+                        eprintln!("mountguard: {label}: {action}");
+                        events.record(Kind::Service {
+                            target: &label,
+                            action,
+                        });
+                    }
+                    Ok(None) => {
+                        self.pending.remove(&label);
+                    }
+                    Err(error) => {
+                        if self.pending.insert(label.clone()) {
+                            eprintln!(
+                                "mountguard: {label}: waiting for verified systemd state ({error})"
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+            if service.resume_after_loss && state != Health::Verified {
+                continue;
+            }
+
             if state == Health::Verified
                 && self.stopped.contains_key(&service.label())
                 && let Some(store) = &self.store
@@ -367,6 +437,15 @@ impl Controller {
                 store.save("services.json", &(&self.boot, remaining))?;
             }
             let result = self.step(service, state, dry_run, |id| {
+                let id = if service.resume_after_loss {
+                    let stamp = crate::handoff::inactive(config, service)?;
+                    if stamp == 0 || id != Some(stamp.to_string().as_str()) {
+                        return Err("systemd activation changed, inspect manually".into());
+                    }
+                    Some(service.name.as_str())
+                } else {
+                    id
+                };
                 change(service, id, || {
                     let required = if id.is_some() {
                         Health::Verified
@@ -410,6 +489,8 @@ mod tests {
             backend: Backend::Docker,
             mounts: vec!["data".into(), "cache".into()],
             manage: true,
+            custom_target: false,
+            resume_after_loss: false,
             members: vec![],
             tcp_port: None,
             verify: false,
@@ -429,6 +510,16 @@ mod tests {
         ] {
             assert!(group_links(&s, &bad).is_err());
         }
+    }
+
+    #[test]
+    fn custom_target_requires_a_local_exact_fragment() {
+        let cfg = Config::parse(include_str!("../examples/migration.toml")).unwrap();
+        let s = &cfg.services[0];
+        let props = "Wants=archive-api.service archive-api.socket\nConsistsOf=archive-api.service archive-api.socket\nFragmentPath=/etc/systemd/system/archive-stack.target";
+        assert!(group_links(s, props).is_ok());
+        assert!(group_links(s, &props.replace("/etc/", "/usr/lib/")).is_err());
+        assert!(group_links(s, &props.replace("archive-stack.target", "other.target")).is_err());
     }
 
     #[test]

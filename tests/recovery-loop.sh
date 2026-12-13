@@ -114,6 +114,65 @@ findmnt -n --mountpoint "$target" -o OPTIONS | grep -qw nodev
 "$mg" -c config watch --recover --count 1 --json >report 2>log
 test ! -s log
 test "$(grep -c 'mount command completed' history/events.jsonl)" = 1
+# Recreate a shared parent, shared filesystem, journal bind and overlay
+# inside a disposable mount namespace. The controller must wait for release.
+(
+    mkdir "$target/logs" "$target/merged" journal lower upper work held
+    mount --make-shared /media
+    mount --make-shared "$target"
+    mount --bind "$target/logs" journal
+    mount -t overlay overlay -o "lowerdir=$dir/lower,upperdir=$dir/upper,workdir=$dir/work" "$target/merged"
+    cp config migration
+    printf 'wait_for_release=true\nescalate_after_secs=60\n' >> migration
+    "$mg" -c migration audit --json >audit
+    grep -q 'shared=true parent_shared=true aliases=1 submounts=1' audit
+    test ! -e recovery.json
+    # Only detach this disposable private alias, with a held cwd and fd.
+    mount --bind "$target/logs" held
+    mount --make-private held
+    (
+        cd held
+        exec 7<.
+        umount -l "$dir/held"
+        rc=0
+        "$mg" -c "$dir/migration" audit --json >"$dir/refs" || rc=$?
+        test "$rc" = 1
+        grep -q '"detached":true' "$dir/refs"
+        grep -q '"kind":"cwd"' "$dir/refs"
+        grep -q '"kind":"fd"' "$dir/refs"
+    )
+    mkdir simulated-loss
+    "$mg" -c migration watch --recover --interval 2 --count 6 --json >snapshot 2>changes &
+    watcher=$!
+    wait_for() {
+        for _ in {1..70}; do
+            if grep -q "$1" "$2"; then return; fi
+            sleep 0.1
+        done
+        cat changes snapshot
+        exit 1
+    }
+    wait_for '"state":"matched"' snapshot
+    sleep 0.3
+    mount --bind "$dir/simulated-loss" /sys/dev/block
+    wait_for 'waiting for host to release' changes
+    mountpoint -q "$target"
+    mountpoint -q journal
+    mountpoint -q "$target/merged"
+    findmnt -n -o PROPAGATION --mountpoint /media | grep -qw shared
+    # The test harness represents host-managed teardown and a returning disk.
+    umount "$target/merged"
+    umount journal
+    umount "$target"
+    umount /sys/dev/block
+    wait_for 'mount command completed' changes
+    wait "$watcher"
+    test "$(grep -c '"state":"matched"' snapshot)" -ge 2
+    findmnt -n -o PROPAGATION --mountpoint /media | grep -qw shared
+    mount --make-private "$target"
+    mount --make-private /media
+    echo "Shared release and detached directory checks passed"
+)
 # Hide sysfs entries inside this private namespace only, without removing a
 # real device. A live watcher must have witnessed the mount before cleanup.
 echo 'cleanup_stale=true' >> config

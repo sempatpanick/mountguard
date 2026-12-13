@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod audit;
 mod config;
 #[cfg(any(target_os = "linux", test))]
 mod diagnostics;
@@ -8,6 +10,8 @@ mod discovery;
 #[cfg(any(target_os = "linux", test))]
 mod events;
 #[cfg(target_os = "linux")]
+mod handoff;
+#[cfg(target_os = "linux")]
 mod linux;
 #[cfg(any(target_os = "linux", test))]
 mod mountinfo;
@@ -17,6 +21,8 @@ mod orphans;
 mod protection;
 #[cfg(target_os = "linux")]
 mod recovery;
+#[cfg(target_os = "linux")]
+mod references;
 #[cfg(target_os = "linux")]
 mod stale;
 #[cfg(target_os = "linux")]
@@ -55,6 +61,12 @@ enum Command {
     Config {
         #[command(subcommand)]
         action: ConfigAction,
+    },
+    /// Inspect migration readiness without changing mounts, services or state
+    Audit {
+        /// Check an existing recovery service or timer for conflicts (repeatable)
+        #[arg(long = "conflict-unit")]
+        conflicts: Vec<String>,
     },
     /// Show one line per configured mount
     Status,
@@ -200,6 +212,9 @@ fn snapshot(config: &Config) -> Result<Vec<diagnostics::Report<'_>>, String> {
 #[cfg(target_os = "linux")]
 fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
     use std::io::{self, Write};
+    if let Command::Audit { conflicts } = &cli.command {
+        return audit::run(config, conflicts, cli.json);
+    }
     if matches!(cli.command, Command::Health) {
         return protection::check(config, &snapshot(config)?, cli.json);
     }
@@ -305,9 +320,6 @@ fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
                 match event {
                     Ok(reports) => {
                         print_reports(cli, reports);
-                        if *manage_services || *dry_run {
-                            controller.update(config, reports, *dry_run, &events)?;
-                        }
                     }
                     Err(error) if cli.json => println!("{}", json!({"error":error})),
                     Err(error) => eprintln!("mountguard: {error}"),
@@ -315,6 +327,12 @@ fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
                 io::stdout().flush().map_err(|e| e.to_string())
             },
             |sample, phase| {
+                if *manage_services || *dry_run {
+                    match sample {
+                        Ok(reports) => controller.update(config, reports, *dry_run, &events)?,
+                        Err(_) => controller.evidence.clear(),
+                    }
+                }
                 if (*recover || *manage_services)
                     && let Ok(reports) = sample
                 {

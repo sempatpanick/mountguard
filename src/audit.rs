@@ -1,0 +1,243 @@
+//! Read-only migration preflight. Never run the controller or raw device tools.
+use crate::{
+    config::{Backend, Config},
+    diagnostics::State,
+    discovery, handoff, linux, mountinfo, protection, recovery, references,
+};
+use serde::Serialize;
+use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt, path::Path};
+
+#[derive(Serialize)]
+struct Finding {
+    level: &'static str,
+    subject: String,
+    detail: String,
+}
+
+fn valid_unit(name: &str) -> bool {
+    name.len() <= 255
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-@:".contains(&b))
+        && [".timer", ".service", ".path"]
+            .iter()
+            .any(|s| name.ends_with(s))
+}
+
+pub fn run(config: &Config, conflicts: &[String], json: bool) -> Result<u8, String> {
+    if conflicts.iter().any(|u| !valid_unit(u)) {
+        return Err("provide exact service, path or timer unit names".into());
+    }
+    let raw = linux::table()?;
+    let entries = mountinfo::parse(&raw)?;
+    let reports = crate::snapshot(config)?;
+    let fstab = fs::read_to_string("/etc/fstab");
+    let mut findings = Vec::new();
+    let mut add = |level, subject: &str, detail: &str| {
+        findings.push(Finding {
+            level,
+            subject: subject.into(),
+            detail: detail.into(),
+        })
+    };
+    for (m, r) in config.mounts.iter().zip(&reports) {
+        let policy = &m.recovery;
+        if !policy.enabled {
+            add("blocker", &m.name, "no enabled recovery policy")
+        }
+        if r.state != State::Matched {
+            add("blocker", &m.name, &r.detail)
+        }
+        if let Err(reason) = fstab
+            .as_deref()
+            .map_err(|_| "cannot inspect fstab")
+            .and_then(|text| recovery::options(text, m))
+        {
+            add("blocker", &m.name, reason)
+        }
+        let Ok(Some(entry)) = mountinfo::lookup(&entries, &m.path) else {
+            continue;
+        };
+        let parent_shared = entries.iter().any(|e| e.id == entry.parent && e.shared);
+        let aliases = entries
+            .iter()
+            .filter(|e| e.device == entry.device && e.id != entry.id)
+            .count();
+        let children = entries
+            .iter()
+            .filter(|e| {
+                e.id != entry.id && Path::new(OsStr::from_bytes(&e.path)).starts_with(&m.path)
+            })
+            .count();
+        add(
+            "info",
+            &m.name,
+            &format!(
+                "shared={} parent_shared={parent_shared} aliases={aliases} submounts={children}",
+                entry.shared
+            ),
+        );
+        if entry.shared || parent_shared {
+            if policy.wait_for_release {
+                add(
+                    "review",
+                    &m.name,
+                    "shared propagation, verify host release and peer visibility on disposable storage",
+                )
+            } else {
+                add(
+                    "blocker",
+                    &m.name,
+                    "shared propagation requires a host release plan, review wait_for_release",
+                )
+            }
+        }
+        if aliases + children > 0 {
+            add(
+                "review",
+                &m.name,
+                "verify that every alias and child mount is released before recovery",
+            )
+        }
+        if policy.cleanup_stale && !mountinfo::isolated(&entries, entry) {
+            add(
+                "blocker",
+                &m.name,
+                "direct stale cleanup cannot act on the current mount topology",
+            )
+        }
+        if !policy.cleanup_stale && !policy.wait_for_release {
+            add(
+                "review",
+                &m.name,
+                "missing-mount recovery alone cannot release stale storage",
+            )
+        }
+    }
+    for unit in conflicts {
+        let output = discovery::run(
+            Backend::Systemd,
+            &[
+                "show",
+                "--property=ActiveState,UnitFileState,LoadState",
+                "--",
+                unit,
+            ],
+        )?;
+        if !output.lines().any(|l| l == "LoadState=loaded") {
+            add(
+                "review",
+                unit,
+                "unit not loaded, verify recovery ownership independently",
+            )
+        } else if !output.lines().any(|l| l == "ActiveState=inactive")
+            || output
+                .lines()
+                .any(|l| l.starts_with("UnitFileState=enabled"))
+        {
+            add(
+                "blocker",
+                unit,
+                "competing unit is active, enabled or not safely inactive",
+            )
+        } else {
+            add(
+                "review",
+                unit,
+                "inactive, check indirect activation by timers and device rules",
+            )
+        }
+    }
+    if conflicts.is_empty() {
+        add(
+            "review",
+            "host",
+            "check other recovery owners, including udev, timers and existing scripts",
+        )
+    }
+    for s in config.services.iter().filter(|s| s.manage || s.verify) {
+        if s.backend == Backend::Docker {
+            add(
+                "review",
+                &s.name,
+                "verify Docker health separately, audit does not connect to the Docker socket",
+            );
+            continue;
+        }
+        if let Err(err) = protection::audit_group(s) {
+            add("blocker", &s.name, &err)
+        }
+        if s.resume_after_loss {
+            if let Err(err) = handoff::binding(config, s) {
+                add("blocker", &s.name, &err)
+            }
+        } else if !s.members.is_empty() {
+            add(
+                "review",
+                &s.name,
+                "external group stops will not be resumed",
+            )
+        }
+    }
+    let refs = references::scan(&entries, reports.iter().filter_map(|r| r.device.as_deref()))
+        .map_err(|e| format!("reference scan: {e}"))?;
+    if refs.incomplete > 0 || refs.truncated {
+        add(
+            "blocker",
+            "processes",
+            "incomplete process scan or truncated reference list",
+        )
+    }
+    if refs.items.iter().any(|r| r.detached) {
+        add(
+            "blocker",
+            "processes",
+            "detached or hidden disk references, inspect before migration",
+        )
+    }
+    if !refs.items.is_empty() {
+        add(
+            "review",
+            "processes",
+            "review working directories and open files before testing release",
+        )
+    }
+    if refs.other_namespaces > 0 {
+        add(
+            "review",
+            "processes",
+            "other mount namespaces excluded from reference scan",
+        )
+    }
+    if raw != linux::table()? {
+        return Err("mount table changed during audit, rerun".into());
+    }
+    let blocked = findings.iter().any(|f| f.level == "blocker");
+    let result = if blocked { "blocked" } else { "review" };
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"result":result,"findings":findings,"mounts":reports,"references":refs})
+        );
+    } else {
+        println!("Migration assessment: {result}");
+        for f in findings {
+            println!("{}  {}  {}", f.level, f.subject, f.detail)
+        }
+        refs.print();
+    }
+    Ok(u8::from(blocked))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_globs_options_and_unrelated_units() {
+        for u in ["*.timer", "--help", "../watch.service", "reboot.target"] {
+            assert!(!valid_unit(u))
+        }
+        assert!(valid_unit("volume-reconcile.timer"));
+    }
+}

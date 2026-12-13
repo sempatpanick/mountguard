@@ -4,9 +4,9 @@ use std::str;
 pub struct Entry {
     pub id: u64,
     #[cfg(target_os = "linux")]
-    shared: bool,
-    parent: u64,
-    path: Vec<u8>,
+    pub shared: bool,
+    pub parent: u64,
+    pub path: Vec<u8>,
     pub device: String,
     pub filesystem: String,
     pub full_root: bool,

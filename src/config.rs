@@ -24,6 +24,10 @@ pub struct Service {
     pub mounts: Vec<String>,
     #[serde(default)]
     pub manage: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub custom_target: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resume_after_loss: bool,
     #[serde(default)]
     pub members: Vec<String>,
     #[serde(default)]
@@ -59,6 +63,8 @@ pub struct Mount {
 pub struct Recovery {
     pub enabled: bool,
     pub cleanup_stale: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub wait_for_release: bool,
     pub check_orphans: bool,
     pub escalate_after_secs: Option<u64>,
     pub max_attempts: u32,
@@ -71,6 +77,7 @@ impl Default for Recovery {
         Self {
             enabled: false,
             cleanup_stale: false,
+            wait_for_release: false,
             check_orphans: false,
             escalate_after_secs: None,
             max_attempts: 3,
@@ -150,6 +157,13 @@ impl Config {
             {
                 return Err(format!("{name}: escalate_after_secs must be 1–604800"));
             }
+            if recovery.wait_for_release
+                && (recovery.cleanup_stale || recovery.escalate_after_secs.is_none())
+            {
+                return Err(format!(
+                    "{name}: wait_for_release needs escalate_after_secs and cannot use cleanup_stale"
+                ));
+            }
             if recovery.enabled && path == "/" {
                 return Err(format!("{name}: cannot recover the root filesystem"));
             }
@@ -160,10 +174,54 @@ impl Config {
             let name = &service.name;
             let systemd = service.backend == Backend::Systemd;
             let group = systemd && name.ends_with(".target");
+            if (service.custom_target || service.resume_after_loss) && !group {
+                return Err(format!("{name}: group options require a systemd target"));
+            }
+            if service.resume_after_loss && !(service.manage && service.verify) {
+                return Err(format!(
+                    "{name}: resume_after_loss requires manage and verify"
+                ));
+            }
             if group {
-                if service.members.is_empty() || !name.starts_with("mountguard-") {
+                if service.custom_target
+                    && (name.starts_with("systemd-")
+                        || name.starts_with("runlevel")
+                        || matches!(
+                            name.as_str(),
+                            "shutdown.target"
+                                | "poweroff.target"
+                                | "reboot.target"
+                                | "halt.target"
+                                | "rescue.target"
+                                | "emergency.target"
+                                | "sysinit.target"
+                                | "basic.target"
+                                | "default.target"
+                                | "multi-user.target"
+                                | "graphical.target"
+                                | "local-fs.target"
+                                | "remote-fs.target"
+                                | "network.target"
+                                | "network-online.target"
+                                | "umount.target"
+                                | "sockets.target"
+                                | "timers.target"
+                                | "paths.target"
+                                | "swap.target"
+                                | "sleep.target"
+                                | "suspend.target"
+                                | "hibernate.target"
+                                | "kexec.target"
+                                | "final.target"
+                        ))
+                {
+                    return Err(format!("{name}: reserved system target"));
+                }
+                if service.members.is_empty()
+                    || (!name.starts_with("mountguard-") && !service.custom_target)
+                {
                     return Err(format!(
-                        "{name}: use a dedicated mountguard-*.target with members"
+                        "{name}: declare members and use mountguard-*.target or opt in to a custom_target"
                     ));
                 }
                 for member in &service.members {
@@ -315,6 +373,27 @@ mounts = ["external-ssd"]
             ("mountguard-archive.target", "regular.service"),
         ] {
             assert!(Config::parse(&sample.replace(from, to)).is_err(), "{to}");
+        }
+    }
+
+    #[test]
+    fn custom_groups_and_waiting_are_explicit() {
+        let policy = include_str!("../examples/migration.toml");
+        assert!(Config::parse(policy).unwrap().services[0].resume_after_loss);
+        for (from, to) in [
+            ("custom_target = true", "custom_target = false"),
+            ("archive-stack.target", "multi-user.target"),
+            ("archive-stack.target", "shutdown.target"),
+            ("archive-stack.target", "worker.service"),
+            ("manage = true", "manage = false"),
+            ("verify = true", "verify = false"),
+            ("escalate_after_secs = 180", ""),
+            (
+                "wait_for_release = true",
+                "wait_for_release = true\ncleanup_stale = true",
+            ),
+        ] {
+            assert!(Config::parse(&policy.replace(from, to)).is_err(), "{from}");
         }
     }
 

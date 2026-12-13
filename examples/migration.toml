@@ -1,0 +1,21 @@
+# Example only. This group must already exist in the system manager.
+[[mounts]]
+name = "archive"
+path = "/mnt/archive"
+uuid = "12345678-abcd-4321-9876-abcdef123456"
+filesystem = "ext4"
+
+[mounts.recovery]
+enabled = true
+wait_for_release = true
+escalate_after_secs = 180
+
+[[services]]
+backend = "systemd"
+name = "archive-stack.target"
+members = ["archive-api.service", "archive-api.socket"]
+mounts = ["archive"]
+custom_target = true
+manage = true
+resume_after_loss = true
+verify = true
