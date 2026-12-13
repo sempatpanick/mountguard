@@ -172,14 +172,34 @@ pub fn run(config: &Config, conflicts: &[String], json: bool) -> Result<u8, Stri
         }
         if let Err(err) = protection::audit_group(s) {
             add("blocker", &s.name, &err)
-        }
-        if s.resume_after_loss {
+        } else {
             for unit in &s.resume_services {
                 add(
                     "info",
                     unit,
                     "verified mount-dependent service in the group resume request",
                 );
+            }
+        }
+        if s.resume_after_loss {
+            add(
+                "review",
+                &s.name,
+                "verify retention of activation timestamps while inactive",
+            );
+            for unit in s.members.iter().filter(|u| u.ends_with(".service")) {
+                match discovery::run(
+                    Backend::Systemd,
+                    &["show", "--property=KillMode", "--value", "--", unit],
+                ) {
+                    Ok(mode) if matches!(mode.trim(), "process" | "none") => add(
+                        "review",
+                        unit,
+                        "service stop may leave child processes, verify graceful shutdown and cgroup release",
+                    ),
+                    Err(_) => add("review", unit, "cannot inspect service stop behavior"),
+                    _ => {}
+                }
             }
             for member in &s.allow_failed_stops {
                 add(

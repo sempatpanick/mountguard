@@ -71,11 +71,18 @@ ln -s /dev/null "$units/$legacy"
 systemctl daemon-reload
 audit helper 1
 jq -e '.references.incomplete == 0 and any(.findings[]; .detail | contains("masked and inactive, checked"))' "$dir/report"
-# An authorized controller can get past the inspection gate when clear.
-# A busy host may already have detached references and must then refuse.
+# A missing volume at startup provides no device for peer checks.
 rc=0
 setpriv --bounding-set=-all,+sys_admin,+dac_read_search --no-new-privs \
     "$mg" -c "$dir/helper" watch --recover --count 1 >"$dir/watch" 2>&1 || rc=$?
+test "$rc" = 1
+grep -q 'previous device unknown, cannot verify other namespaces' "$dir/watch"
+# An authorized controller using the default scan can proceed when clear.
+sed '/^check_namespaces/d' "$dir/helper" >"$dir/default-scan"
+# A busy host may already have detached references and must then refuse.
+rc=0
+setpriv --bounding-set=-all,+sys_admin,+dac_read_search --no-new-privs \
+    "$mg" -c "$dir/default-scan" watch --recover --count 1 >"$dir/watch" 2>&1 || rc=$?
 test "$rc" = 1
 if jq -e '.references.detached_total == 0' "$dir/report"; then
     grep -q 'waiting for expected UUID device' "$dir/watch"

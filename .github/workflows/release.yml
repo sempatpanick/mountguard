@@ -63,6 +63,7 @@ jobs:
           test -f packaging/systemd/mountguard.service
           test -f packaging/systemd/mountguard-recovery.service
           test -f packaging/systemd/mountguard-retain@.service
+          test -f packaging/systemd/90-mountguard-drain.conf
           test -f packaging/systemd/mountguard-inspector.socket
           test -f packaging/systemd/mountguard-inspector@.service
           test -f packaging/systemd/70-mountguard-inspector.conf

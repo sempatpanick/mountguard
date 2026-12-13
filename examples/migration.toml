@@ -12,6 +12,8 @@ filesystem = "ext4"
 [mounts.recovery]
 enabled = true
 wait_for_release = true
+# Require a known previous device and wait for private mounts to drain.
+# check_namespaces = true
 escalate_after_secs = 180
 
 [[services]]
@@ -22,6 +24,9 @@ mounts = ["archive"]
 custom_target = true
 manage = true
 resume_after_loss = true
+# If the group also contains archive-log.mount, a separate service with
+# Requires=archive-log.mount and After=archive-log.mount can be restored.
+# resume_services = ["archive-sync.service"]
 # Only for reviewed service cleanup failures. See docs/migration.md.
 # allow_failed_stops = ["archive-api.service"]
 verify = true

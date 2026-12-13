@@ -34,14 +34,25 @@ The JSON `references` object includes the following counts.
 
 | Field | Meaning |
 | --- | --- |
-| `total` | All observed references to the selected devices plus detached references. A process can have many references. |
+| `total` | Observed references to selected devices plus detached references in the scanner's mount namespace. A process can have many references. |
 | `detached_total` | Detached references in the full scan. Any positive count blocks migration. |
 | `incomplete` | Processes with inspection errors. Any positive count blocks migration and host-managed release. |
 | `permission_denied` | Subset of incomplete inspections due to access denial. |
 | `other_namespaces` | Processes outside the scanner's mount namespace. Review separately. |
+| `namespaces_checked` | Whether the additional checks below ran. A false value means the two peer counts are unavailable. |
+| `peer_mount_processes` | Processes in other mount namespaces whose mount tables expose a selected device. Several processes may share one mount. |
+| `peer_references` | Matching open descriptors, executables, roots and working directories in those other namespaces. These are separate from `total` and `items`. |
 | `items`, `truncated` | Up to 256 examples, detached first. Truncation limits display only. |
 
 The audit allows routine use of a healthy mount. During recovery, even one observed reference to the old disk or a detached disk prevents release. Compare counts only across scans of similar workloads.
+
+## Check other mount namespaces
+
+A container can keep a bind mount after the host path disappears. Set `check_namespaces = true` alongside `wait_for_release = true` under `[mounts.recovery]` to check for this. The audit includes all monitored devices when any mount requests the check. Recovery applies the option per volume. Expect positive peer counts during normal use.
+
+The scanner reads each process's [mount table](https://man7.org/linux/man-pages/man5/proc_pid_mountinfo.5.html) and compares device numbers. It neither enters the namespace nor opens the application files. It does not classify mount IDs belonging to other namespaces against the host table. This check cannot cover every overlay backing file, memory mapping, hidden mount, inaccessible task or race. Keep the Docker orphan check when applicable.
+
+Either positive peer count blocks host-managed remounting until release. An incomplete scan or unknown previous device also blocks the operation. In particular, a fresh start with the disk already missing can require manual recovery. Preserve same-boot state on independent storage. Test late arrival with the original boot safeguards in place.
 
 ## Inspect across users
 
@@ -141,6 +152,28 @@ Enable `resume_after_loss = true` only on a managed, verified systemd group. Thi
 3. After every required mount matches again, MountGuard rechecks the inactive group and timestamp and consumes permission before requesting one start. A changed activation, partial stop, missing timestamp or failed start requires review. `--state-dir` preserves an already confirmed handoff across a controller restart in the same boot. A manager that unloads inactive units can lose timestamp evidence.
 
 This policy infers a stop from observations. Systemd does not establish the operator's intent through these properties. A manual stop coinciding with disk loss can qualify. Suspend management before intentional maintenance. If the host already starts the group, leave this policy off.
+
+### Preserve activation history
+
+Systemd can [unload an inactive target](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#Unit%20Garbage%20Collection) and forget its timestamps. If no independent unit retains it, install the optional [retention template](../packaging/systemd/mountguard-retain@.service) under `/run/systemd/system` for a supervised trial. Reload systemd and start the instance for the exact target, for example `mountguard-retain@archive-stack.target.service`, before starting the controller. The instance uses only `After=%i` to reference the target. It can remain active while the workload is stopped. Confirm the inactive target still has its original nonzero activation timestamp on a replica. Stop and withdraw the instance and template after the trial controller exits.
+
+### Restore a mount-dependent service
+
+A service that requires a bind mount can stop when the mount goes away. Mounting it again does not by itself start that service. For an existing group that includes `archive-log.mount`, an example addition to its `[[services]]` table is
+
+```toml
+resume_services = ["archive-sync.service"]
+```
+
+Use this only with `resume_after_loss`. The service must be outside the group and have both `Requires=` and `After=` for the same declared mount member. Review its unit and indirect dependencies first. It must accept manual starts and stay active on success. An inactive service at baseline prevents restart evidence. A queued job, failed state, live cgroup or remaining PID during release blocks the handoff. Failed-stop exceptions do not apply to these services.
+
+After verified loss and return, MountGuard includes the named services in the same one-time `systemctl start` invocation as the group. Systemd orders startup according to unit dependencies. Partial success is possible. Check each service and actual application output, especially log persistence. MountGuard does not repeat a consumed start request.
+
+### Graceful worker shutdown
+
+An inactive service may still have child processes. The release checks require no outstanding job, main PID, control PID or reported cgroup for each service member. Review `KillMode=process` and `KillMode=none` on the host. The optional [worker drop-in](../packaging/systemd/90-mountguard-drain.conf) asks systemd to deliver SIGTERM to the service cgroup without a final forced kill. Only test it on a dedicated service after reviewing all its children, timeouts and stop commands. See [systemd.kill](https://www.freedesktop.org/software/systemd/man/latest/systemd.kill.html).
+
+Do not apply this example globally or to a shared runtime. Container scopes may live outside the service cgroup. Test the runtime's graceful stop procedure, shim exit, private mount release and data integrity on a replica. If cleanup hangs or fails, leave control paused and investigate. MountGuard never signals a task to force recovery.
 
 ### Failed cleanup
 

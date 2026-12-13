@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.0 — 2026-12-14
+
+- Add opt-in `check_namespaces` to inspect other processes' visible mounts and references before recovering storage. Refuse an unknown previous device with this option. Report private usage separately in audits.
+- Add `resume_services` for verified services that depend on a group mount. Include them in the verified restart request only after a witnessed loss and clean release.
+- Check inactive service jobs, PIDs and cgroups, repeat orphan checks before mounting and flag service stop policies that may leave children behind.
+- Ship optional systemd examples for preserving activation history and gracefully stopping a dedicated worker. Exercise private mounts, a Docker bind, a dependent service and rollback on disposable storage. Use matching controller and inspector builds.
+
 ## 0.10.0 — 2026-12-14
 
 - Support supervised handoffs on hosts with a non-executable `/run`. A volatile systemd generator link points to a reviewed executable on separate storage. Removing the link and reloading restores the original definitions.

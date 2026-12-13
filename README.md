@@ -103,6 +103,8 @@ The example uses a synthetic UUID. Exit 1 is expected if the target is missing. 
 
 ## Check migration readiness
 
+For machines running containers, [check private mounts](docs/migration.md#check-other-mount-namespaces) before remounting a disk. A [mount-dependent service](docs/migration.md#restore-a-mount-dependent-service) such as a log writer can resume alongside a verified workload group. Both options are off by default.
+
 For a [temporary handoff](docs/migration.md#single-boot-trial), keep the original boot configuration intact. A reviewed generator can mask only the listed competitors for this boot. The [group restart policy](docs/migration.md#resume-a-group-stopped-during-storage-loss) handles ordered systemd stops. Failed members still block release by default.
 
 With `conflict_units` configured, `audit` also checks where the trial generator could run. Use `sudo mountguard -c proposed.toml trial-generator --check --json` to inspect that choice separately. On hosts with `noexec` on `/run`, the runtime entry can link to a protected executable on independent storage. Keep the mount flags unchanged.

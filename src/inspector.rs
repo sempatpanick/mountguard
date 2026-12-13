@@ -27,7 +27,7 @@ struct Request {
     mount_ns: u64,
     pid_ns: u64,
     devices: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     check_namespaces: bool,
 }
 
