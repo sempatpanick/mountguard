@@ -48,6 +48,7 @@ mod tests {
             read_only: Some(false),
             state,
             detail: String::new(),
+            services: Vec::new(),
         }])
     }
 

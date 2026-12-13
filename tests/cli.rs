@@ -6,6 +6,7 @@ const SAMPLE: &str = "examples/mountguard.toml";
 fn run(args: &[&str], code: i32) -> Output {
     let result = Command::new(env!("CARGO_BIN_EXE_mountguard"))
         .env_remove("MOUNTGUARD_DISCORD_WEBHOOK_FILE")
+        .env_remove("MOUNTGUARD_INVENTORY")
         .args(args)
         .output()
         .expect("launch binary");
@@ -134,5 +135,85 @@ fn invalid_webhook_keeps_watching_and_writes_private_history() {
     assert_eq!(events[1]["state"], "missing");
     fs::remove_file(log).unwrap();
     fs::remove_file(secret).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn service_management_requires_explicit_configuration_and_flags() {
+    let sample = "examples/services.toml";
+    let output = run(&["config", "validate", "-c", sample, "--json"], 0);
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["managed"], 0);
+    assert_eq!(result["services"], 2);
+    run(
+        &[
+            "watch",
+            "-c",
+            sample,
+            "--dry-run",
+            "--manage-services",
+            "--count",
+            "1",
+        ],
+        2,
+    );
+    #[cfg(target_os = "linux")]
+    run(
+        &["watch", "-c", sample, "--manage-services", "--count", "1"],
+        2,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn inventory_only_adds_labels_and_dry_run_only_previews_explicit_targets() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("mountguard-plan-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let config = dir.join("mounts.toml");
+    let inventory = dir.join("dependencies.json");
+    let input = format!(
+        "{}\n{}",
+        include_str!("fixtures/missing.toml"),
+        r#"
+[[services]]
+backend = "docker"
+name = "example"
+mounts = ["absent"]
+manage = true
+"#
+    );
+    fs::write(&config, input).unwrap();
+    fs::write(
+        &inventory,
+        r#"{"mounts":{"/mountguard-test-2a3742c1/missing":["docker:other","docker:example"]}}"#,
+    )
+    .unwrap();
+    let mut args = vec![
+        "watch",
+        "-c",
+        config.to_str().unwrap(),
+        "--inventory",
+        inventory.to_str().unwrap(),
+        "--count",
+        "1",
+        "--json",
+    ];
+    let observation = run(&args, 1);
+    assert!(observation.stderr.is_empty());
+    let snapshot: Value = serde_json::from_slice(&observation.stdout).unwrap();
+    assert_eq!(
+        snapshot["mounts"][0]["services"],
+        json!(["docker:example", "docker:other"])
+    );
+    args.push("--dry-run");
+    let preview = run(&args, 1);
+    assert_eq!(preview.stdout, observation.stdout);
+    let message = String::from_utf8(preview.stderr).unwrap();
+    assert!(message.contains("docker:example: would stop") && !message.contains("docker:other"));
+    fs::remove_file(&inventory).unwrap();
+    let degraded = run(&args, 1);
+    assert!(String::from_utf8_lossy(&degraded.stderr).contains("keeping previous inventory"));
+    fs::remove_file(config).unwrap();
     fs::remove_dir(dir).unwrap();
 }

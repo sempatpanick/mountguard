@@ -1,6 +1,6 @@
 # Configuration and results
 
-The default path is `/etc/mountguard/config.toml`. Each `[[mounts]]` entry requires all four fields. The parser rejects unknown keys, including settings for recovery and services.
+The default path is `/etc/mountguard/config.toml`. Each `[[mounts]]` entry requires all four fields. The parser rejects unknown keys. Optional [service dependencies](services.md) use separate `[[services]]` entries.
 
 ```toml
 [[mounts]]
@@ -76,6 +76,6 @@ History starts with `started` and the initial state of each mount. Later entries
 
 Downtime measures elapsed time from the first observed non-matching state to a verified match. It includes inspection gaps and time spent in other non-matching states. Restarting the watcher resets timing and duplicate suppression. Inspection resumption alone never means a mount recovered.
 
-Discord receives startup and inspection events, initial problems, subsequent state changes and recoveries. Healthy initial mounts stay quiet. Messages include the mount name and path where relevant. No filesystem UUIDs or raw diagnostics are included. Use a channel whose members may see these paths.
+Discord receives startup and inspection events, initial problems, subsequent state changes and recoveries. Healthy initial mounts stay quiet. Messages include mount names, paths and any dependency labels. Service actions and previews also produce events. No filesystem UUIDs or raw diagnostics are included. Use a channel whose members may see these details.
 
 Delivery requires `/usr/bin/curl` with HTTPS support and system CA certificates. The worker requests [Discord confirmation](https://docs.discord.com/developers/resources/webhook#execute-webhook) and allows up to two retries for transient failures. A timeout after delivery can result in duplicates. Up to 64 messages can wait in memory. A full queue drops new alerts. Bounded watches drain the queue on normal exit. Shutdown may lose pending alerts. History is independent of delivery and never replayed. History errors, invalid webhooks and delivery errors go to stderr without changing diagnostic exit codes or the JSON snapshot format.

@@ -1,0 +1,22 @@
+[Unit]
+Description=Refresh MountGuard Docker and systemd dependency inventory
+After=docker.service
+
+[Service]
+Type=oneshot
+User=root
+Group=mountguard
+CacheDirectory=mountguard-discovery
+CacheDirectoryMode=0750
+WorkingDirectory=/var/cache/mountguard-discovery
+UMask=0027
+# Avoid socket activation when Docker has been deliberately stopped.
+ExecCondition=/usr/bin/systemctl is-active --quiet docker.service
+ExecStart=/bin/sh -ec '/usr/local/bin/mountguard discover --json > inventory.tmp'
+ExecStartPost=/usr/bin/mv -f inventory.tmp inventory.json
+TimeoutStartSec=90s
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=yes
+LockPersonality=yes

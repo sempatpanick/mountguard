@@ -14,10 +14,17 @@ pub enum Kind<'a> {
     Started,
     InspectionFailed,
     InspectionResumed,
+    #[cfg(target_os = "linux")]
+    Service {
+        target: &'a str,
+        action: &'a str,
+    },
     Mount {
         name: &'a str,
         path: &'a str,
         state: State,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        services: Vec<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         downtime_seconds: Option<u64>,
     },
@@ -71,6 +78,7 @@ impl Tracker {
                 name: r.name,
                 path: r.path,
                 state: r.state,
+                services: r.services.clone(),
                 downtime_seconds: since
                     .filter(|_| r.state == State::Matched)
                     .map(|start| now.duration_since(start).as_secs()),
@@ -106,20 +114,24 @@ impl<'a> Monitor<'a> {
         if self.history.is_none() && self.discord.is_none() {
             return;
         }
+        for kind in self.tracker.transitions(sample, Instant::now()) {
+            self.record(kind);
+        }
+    }
+
+    pub fn record(&self, kind: Kind<'_>) {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        for kind in self.tracker.transitions(sample, Instant::now()) {
-            let event = Event { timestamp, kind };
-            if let Some(dir) = self.history
-                && let Err(e) = append(dir, &event)
-            {
-                eprintln!("mountguard: cannot write event history: {e}");
-            }
-            if let Some(discord) = &self.discord {
-                discord.notify(&event);
-            }
+        let event = Event { timestamp, kind };
+        if let Some(dir) = self.history
+            && let Err(e) = append(dir, &event)
+        {
+            eprintln!("mountguard: cannot write event history: {e}");
+        }
+        if let Some(discord) = &self.discord {
+            discord.notify(&event);
         }
     }
 }
@@ -168,6 +180,7 @@ mod tests {
             read_only: None,
             state,
             detail: "sensitive".into(),
+            services: Vec::new(),
         }
     }
 
@@ -209,6 +222,7 @@ mod tests {
                 name: "a",
                 path: "/srv",
                 state: State::Matched,
+                services: Vec::new(),
                 downtime_seconds: Some(32)
             }]
         );

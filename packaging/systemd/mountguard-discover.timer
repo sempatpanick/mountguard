@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh MountGuard dependencies every five minutes
+
+[Timer]
+OnBootSec=60s
+OnUnitInactiveSec=5min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

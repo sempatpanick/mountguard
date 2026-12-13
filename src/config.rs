@@ -5,6 +5,36 @@ use std::collections::HashSet;
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub mounts: Vec<Mount>,
+    #[serde(default)]
+    pub services: Vec<Service>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    Docker,
+    Systemd,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Service {
+    pub backend: Backend,
+    pub name: String,
+    pub mounts: Vec<String>,
+    #[serde(default)]
+    pub manage: bool,
+}
+
+impl Service {
+    #[cfg(target_os = "linux")]
+    pub fn label(&self) -> String {
+        let prefix = match self.backend {
+            Backend::Docker => "docker",
+            Backend::Systemd => "systemd",
+        };
+        format!("{prefix}:{}", self.name)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,6 +101,32 @@ impl Config {
             }
             uuid.make_ascii_lowercase();
         }
+        let mut targets = HashSet::new();
+        for service in &config.services {
+            let name = &service.name;
+            let systemd = service.backend == Backend::Systemd;
+            if !name.starts_with(|c: char| c.is_ascii_alphanumeric())
+                || name.len() > 255
+                || !name.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || b"._-".contains(&b)
+                        || (systemd && b"@:".contains(&b))
+                })
+                || (systemd && (!name.ends_with(".service") || name == "mountguard.service"))
+                || !targets.insert((service.backend, name))
+            {
+                return Err(format!("invalid or duplicate service target {name:?}"));
+            }
+            let mut refs = HashSet::new();
+            if service.mounts.is_empty()
+                || !service
+                    .mounts
+                    .iter()
+                    .all(|m| names.contains(m.as_str()) && refs.insert(m))
+            {
+                return Err(format!("{name}: expected unique configured mount names"));
+            }
+        }
         Ok(config)
     }
 }
@@ -79,6 +135,30 @@ impl Config {
 mod tests {
     use super::*;
     const SAMPLE: &str = include_str!("../examples/mountguard.toml");
+
+    #[test]
+    fn validates_exact_targets_and_mount_references() {
+        let entry = r#"
+[[services]]
+backend = "systemd"
+name = "worker@1.service"
+mounts = ["external-ssd"]
+"#;
+        let good = format!("{SAMPLE}{entry}");
+        assert!(!Config::parse(&good).unwrap().services[0].manage);
+        for invalid in [
+            "*.service",
+            "--all.service",
+            "mountguard.service",
+            "a/b.service",
+            "worker",
+        ] {
+            assert!(Config::parse(&good.replace("worker@1.service", invalid)).is_err());
+        }
+        assert!(Config::parse(&format!("{good}{entry}")).is_err());
+        assert!(Config::parse(&good.replace("[\"external-ssd\"]", "[\"other\"]")).is_err());
+        assert!(Config::parse(&good.replace("systemd", "docker")).is_err());
+    }
 
     #[test]
     fn normalizes_uuid_and_accepts_root() {

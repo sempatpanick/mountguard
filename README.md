@@ -11,7 +11,7 @@ external-ssd  /srv  Missing  no mount at this exact path
   observed  -  device=-  mode=-
 ```
 
-**MountGuard checks local ext4 and XFS volumes using read-only diagnostics.** It never remounts storage, repairs a filesystem, or restarts a service. A match describes the metadata at inspection time. The disk can still be unresponsive or disconnect after the check.
+**MountGuard monitors local ext4 and XFS volumes in observation-only mode by default.** It never remounts storage or repairs a filesystem. Optional service control requires explicit configuration and a command-line flag. A match describes the metadata at inspection time. The disk can still be unresponsive or disconnect after the check.
 
 ## Try it
 
@@ -46,6 +46,7 @@ Configuration validation works on Windows too. Live diagnostics require Linux wi
 | `status` | List all configured mounts |
 | `check` | Print only issues in text mode |
 | `doctor` | Show expected identity and observed flags and device number |
+| `discover` | List Docker and systemd dependencies for each configured mount |
 | `watch` | Print the first snapshot and subsequent changes |
 
 Use `-c FILE` or `--config FILE` to override `/etc/mountguard/config.toml`. Add `--json` to any command except `init`.
@@ -78,6 +79,12 @@ sudo tail -n 20 /var/lib/mountguard/events.jsonl
 ```
 
 Paste the webhook URL at the hidden prompt. MountGuard sends a startup message, alerts on mount problems and reports observed downtime on recovery. It never tags users or roles. See [delivery and history details](docs/configuration.md#watch-events) for foreground use and limits.
+
+## Docker and systemd
+
+Run `mountguard discover --docker` or `mountguard discover --systemd` on the host with appropriate read access. Omit both flags to query both sources. Discovery covers all configured mount paths. Add explicit dependencies in TOML for workloads with indirect storage use.
+
+The [service guide](docs/services.md) covers the optional inventory timer, Discord impact reports, dry runs and opt-in service protection. The [multi-mount example](examples/services.toml) works without Docker or systemd for offline validation.
 
 ## Development
 

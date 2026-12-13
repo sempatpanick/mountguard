@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0 — 2026-12-13
+
+- Added local Docker and systemd dependency discovery across configured mount paths and an optional systemd inventory timer.
+- Included affected workloads in diagnostics, history and Discord alerts. Existing configurations remain observation-only.
+- Added dry runs and explicitly authorized service stops and starts with multi-mount checks and per-process tracking.
+
 ## 0.3.0 — 2026-12-13
 
 - Added optional Discord alerts for startup, mount failures, inspection gaps and recovery with observed downtime.

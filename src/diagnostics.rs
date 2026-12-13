@@ -27,6 +27,8 @@ pub struct Report<'a> {
     pub read_only: Option<bool>,
     pub state: State,
     pub detail: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<String>,
 }
 
 pub enum Identity {
@@ -50,6 +52,7 @@ pub fn inspect<'a>(
         read_only: None,
         state: State::Unknown,
         detail: String::new(),
+        services: Vec::new(),
     };
     let entry = match mountinfo::lookup(entries, &mount.path) {
         Err(reason) => {

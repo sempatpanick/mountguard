@@ -1,0 +1,26 @@
+# Synthetic UUIDs. Replace both before monitoring real storage.
+[[mounts]]
+name = "data"
+path = "/mnt/data"
+uuid = "12345678-abcd-4321-9876-abcdef123456"
+filesystem = "ext4"
+
+[[mounts]]
+name = "cache"
+path = "/media/Cache Disk"
+uuid = "fedcba98-4321-4000-8000-0123456789ab"
+filesystem = "xfs"
+
+# Both targets are observation-only unless manage is explicitly set to true
+# and watch is also started with --manage-services.
+[[services]]
+backend = "docker"
+name = "worker"
+mounts = ["data", "cache"]
+manage = false
+
+[[services]]
+backend = "systemd"
+name = "indexer.service"
+mounts = ["data"]
+manage = false

@@ -99,10 +99,17 @@ fn payload(event: &Event<'_>) -> Option<String> {
             BLUE,
             "Mount metadata is available again.".into(),
         ),
+        #[cfg(target_os = "linux")]
+        Kind::Service { target, action } => (
+            "Service protection",
+            if action.contains("failed") { RED } else { BLUE },
+            format!("{} · {action}", label(target)),
+        ),
         Kind::Mount {
             name,
             path,
             state,
+            services,
             downtime_seconds,
         } => {
             let (title, color) = match state {
@@ -116,6 +123,16 @@ fn payload(event: &Event<'_>) -> Option<String> {
                 State::Unknown => ("Mount identity unverified", AMBER),
             };
             let mut body = format!("**{}** · `{}`", label(name), label(path));
+            if !services.is_empty() {
+                body.push_str(&format!("\nDependencies ({})", services.len()));
+                for (idx, service) in services.iter().enumerate() {
+                    if body.len() + service.len() > 3850 {
+                        body.push_str(&format!("\n… and {} more", services.len() - idx));
+                        break;
+                    }
+                    body.push_str(&format!("\n`{}`", label(service)));
+                }
+            }
             if let Some(seconds) = downtime_seconds {
                 body.push_str(&format!(
                     "\nObserved downtime: {}h {}m {}s",
@@ -244,6 +261,7 @@ mod tests {
                     name: "ssd",
                     path: "/srv",
                     state,
+                    services: vec!["docker:example".into()],
                     downtime_seconds,
                 },
             })
@@ -261,6 +279,7 @@ mod tests {
             let data: serde_json::Value = serde_json::from_str(&message).unwrap();
             assert_eq!(data["allowed_mentions"]["parse"], json!([]));
             assert!(message.contains("/srv") && message.contains("<t:1234567890:F>"));
+            assert!(message.contains("docker:example"));
             assert!(!message.contains("recovered"));
         }
         let message = render(State::Matched, Some(3662)).unwrap();

@@ -1,6 +1,6 @@
 # How a check works
 
-MountGuard performs one inspection per diagnostic command or repeats it in the foreground with `watch`. It requires no daemon or Docker socket. Only `watch` can write optional event history or send Discord alerts.
+MountGuard performs one inspection per diagnostic command or repeats it in the foreground with `watch`. Mount checks require no daemon or Docker socket. Only `watch` can write optional event history, send Discord alerts or run explicitly enabled service actions.
 
 1. `config.rs` validates the entire file before the first diagnostic read. It treats Linux paths as strings so offline validation also works on Windows.
 2. `linux.rs` reads `/proc/self/mountinfo` in the current mount namespace. `mountinfo.rs` parses the mount and parent IDs, device numbers, root, mount point, filesystem type and both sets of options. Decoding path escapes as bytes avoids lossy string comparisons.
@@ -16,6 +16,12 @@ Before inspecting, the monitor opens a separate descriptor for mount table notif
 `events.rs` tracks each mount by its unique configuration name. A changed device number still appears in stdout, but only state transitions create history entries and alerts. A failed inspection opens a separate gap and preserves each mount's last known state. An incident ends only on a verified match. Durations use a monotonic clock within the current process.
 
 `discord.rs` queues messages for a single worker, preserving order without making inspection wait on HTTPS. The worker passes a validated Discord URL and JSON to curl over stdin. It discards the response body and reports only transport failures or numeric HTTP status. [Delivery limits](configuration.md#watch-events) apply.
+
+## Service dependencies
+
+`discovery.rs` queries the selected local backends only on `discover`. The optional timer publishes a JSON inventory separately from the watcher so Docker outages cannot block observation. The watcher combines discovered labels by mount path with configured service targets by mount name. A change to the labels refreshes stdout. Mount notifications use the current labels when the mount changes state.
+
+`protection.rs` handles the [explicit control policy](services.md#opt-in-control) independently of the inventory. Each service has one incident across all its required mounts. A fresh inspection gates each stop and start. The controller tracks successful stops only in process memory. An inspection error cannot clear ownership or trigger recovery.
 
 ## Limits
 

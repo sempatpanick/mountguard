@@ -3,12 +3,16 @@ mod config;
 mod diagnostics;
 #[cfg(any(target_os = "linux", test))]
 mod discord;
+#[cfg(target_os = "linux")]
+mod discovery;
 #[cfg(any(target_os = "linux", test))]
 mod events;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(any(target_os = "linux", test))]
 mod mountinfo;
+#[cfg(target_os = "linux")]
+mod protection;
 #[cfg(any(target_os = "linux", test))]
 mod watch;
 
@@ -50,6 +54,15 @@ enum Command {
     Check,
     /// Include expected identity and observed mount metadata
     Doctor,
+    /// Discover dependencies from local Docker and systemd (both by default)
+    Discover {
+        /// Include running Docker containers
+        #[arg(long)]
+        docker: bool,
+        /// Include loaded systemd services
+        #[arg(long)]
+        systemd: bool,
+    },
     /// Monitor mounts in the foreground and report changes
     Watch {
         /// Maximum seconds between inspections without a mount or device event
@@ -64,6 +77,15 @@ enum Command {
         /// Read the Discord webhook from a private file and send alerts
         #[arg(long, env = "MOUNTGUARD_DISCORD_WEBHOOK_FILE")]
         discord_webhook_file: Option<PathBuf>,
+        /// Read observation-only dependency labels from discover --json
+        #[arg(long, env = "MOUNTGUARD_INVENTORY")]
+        inventory: Option<PathBuf>,
+        /// Preview protection actions for managed targets without changing them
+        #[arg(long, conflicts_with = "manage_services")]
+        dry_run: bool,
+        /// Allow control of explicitly managed targets
+        #[arg(long)]
+        manage_services: bool,
     },
 }
 
@@ -100,10 +122,20 @@ fn run(cli: &Cli) -> Result<u8, String> {
     let config = Config::parse(&input)?;
     if matches!(cli.command, Command::Config { .. }) {
         let count = config.mounts.len();
+        let services = config.services.len();
+        let managed = config.services.iter().filter(|s| s.manage).count();
         if cli.json {
-            println!("{}", json!({"valid":true, "mounts":count}));
+            let mut result = json!({"valid":true, "mounts":count});
+            if services > 0 {
+                result["services"] = json!(services);
+                result["managed"] = json!(managed);
+            }
+            println!("{result}");
         } else {
             println!("Configuration valid ({count} configured)");
+            if services > 0 {
+                println!("{services} service dependencies, {managed} eligible for management");
+            }
         }
         return Ok(0);
     }
@@ -136,24 +168,72 @@ fn snapshot(config: &Config) -> Result<Vec<diagnostics::Report<'_>>, String> {
 #[cfg(target_os = "linux")]
 fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
     use std::io::{self, Write};
+    if let Command::Discover { docker, systemd } = cli.command {
+        let inventory = discovery::discover(config, docker || !systemd, systemd || !docker)?;
+        if cli.json {
+            println!("{}", json!(inventory));
+        } else {
+            for (path, targets) in inventory.mounts {
+                println!("{path}  ({} dependencies)", targets.len());
+                for target in targets {
+                    println!("  {target}");
+                }
+            }
+        }
+        return Ok(0);
+    }
     if let Command::Watch {
         interval,
         count,
         history_dir,
         discord_webhook_file,
+        inventory,
+        dry_run,
+        manage_services,
     } = &cli.command
     {
+        if *manage_services && !config.services.iter().any(|s| s.manage) {
+            return Err(
+                "--manage-services requires at least one service with manage = true".into(),
+            );
+        }
+        let mut controller = protection::Controller::default();
+        let mut dependencies = discovery::Inventory::default();
+        let mut unavailable = false;
         let mut events =
             events::Monitor::new(history_dir.as_deref(), discord_webhook_file.as_deref());
         let mut changes = linux::Changes::new();
         return watch::poll(
             *count,
-            || snapshot(config),
+            || {
+                let mut reports = snapshot(config)?;
+                if let Some(path) = inventory {
+                    match discovery::Inventory::load(path) {
+                        Ok(data) => {
+                            dependencies = data;
+                            unavailable = false;
+                        }
+                        Err(error) => {
+                            if !unavailable {
+                                eprintln!("mountguard: {error}, keeping previous inventory");
+                            }
+                            unavailable = true;
+                        }
+                    }
+                }
+                dependencies.annotate(config, &mut reports);
+                Ok(reports)
+            },
             || changes.wait(std::time::Duration::from_secs(interval.get().into())),
             |event| {
                 events.observe(event);
                 match event {
-                    Ok(reports) => print_reports(cli, reports),
+                    Ok(reports) => {
+                        print_reports(cli, reports);
+                        if *manage_services || *dry_run {
+                            controller.update(config, reports, *dry_run, &events);
+                        }
+                    }
                     Err(error) if cli.json => println!("{}", json!({"error":error})),
                     Err(error) => eprintln!("mountguard: {error}"),
                 }
@@ -161,7 +241,8 @@ fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
             },
         );
     }
-    let reports = snapshot(config)?;
+    let mut reports = snapshot(config)?;
+    discovery::Inventory::default().annotate(config, &mut reports);
     print_reports(cli, &reports);
     Ok(watch::exit_code(&reports))
 }
@@ -178,6 +259,9 @@ fn print_reports(cli: &Cli, reports: &[diagnostics::Report<'_>]) {
                 continue;
             }
             println!("{}  {}  {:?}  {}", r.name, r.path, r.state, r.detail);
+            if !r.services.is_empty() {
+                println!("  dependencies  {}", r.services.join(", "));
+            }
             if matches!(cli.command, Command::Doctor) {
                 println!(
                     "  expected  {}  UUID={}",
