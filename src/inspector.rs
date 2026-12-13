@@ -27,6 +27,8 @@ struct Request {
     mount_ns: u64,
     pid_ns: u64,
     devices: Vec<String>,
+    #[serde(default)]
+    check_namespaces: bool,
 }
 
 fn request(devices: Vec<String>) -> io::Result<Request> {
@@ -35,6 +37,7 @@ fn request(devices: Vec<String>) -> io::Result<Request> {
         mount_ns: fs::metadata("/proc/self/ns/mnt")?.ino(),
         pid_ns: fs::metadata("/proc/self/ns/pid")?.ino(),
         devices,
+        check_namespaces: false,
     })
 }
 
@@ -69,8 +72,12 @@ fn respond(input: &[u8]) -> Result<Scan, String> {
     }
     let table = linux::table()?;
     let entries = mountinfo::parse(&table)?;
-    let result = references::scan(&entries, req.devices.iter().map(String::as_str))
-        .map_err(|e| e.to_string())?;
+    let result = references::scan(
+        &entries,
+        req.devices.iter().map(String::as_str),
+        req.check_namespaces,
+    )
+    .map_err(|e| e.to_string())?;
     if table != linux::table()? {
         return Err("mount table changed during reference scan".into());
     }
@@ -87,9 +94,10 @@ pub fn scan<'a>(
     use_inspector: bool,
     entries: &[Entry],
     devices: impl Iterator<Item = &'a str>,
+    check_namespaces: bool,
 ) -> io::Result<Scan> {
     if !use_inspector {
-        return references::scan(entries, devices);
+        return references::scan(entries, devices, check_namespaces);
     }
     let dir = fs::symlink_metadata("/run")?;
     let meta = fs::symlink_metadata(SOCKET)?;
@@ -102,7 +110,9 @@ pub fn scan<'a>(
     {
         return Err(io::Error::other("unsafe inspector socket or parent"));
     }
-    let payload = serde_json::to_vec(&request(devices.map(str::to_owned).collect())?)?;
+    let mut query = request(devices.map(str::to_owned).collect())?;
+    query.check_namespaces = check_namespaces;
+    let payload = serde_json::to_vec(&query)?;
     if payload.len() as u64 > LIMIT {
         return Err(io::Error::other("too many devices for inspector"));
     }
@@ -115,7 +125,9 @@ pub fn scan<'a>(
     let bytes = read_message(stream)?;
     let result: Result<Scan, String> = serde_json::from_slice(&bytes)?;
     let scan = result.map_err(inspector_error)?;
-    if scan.permission_denied > scan.incomplete
+    if scan.namespaces_checked != check_namespaces
+        || scan.peer_mount_processes > scan.other_namespaces
+        || scan.permission_denied > scan.incomplete
         || scan.detached_total > scan.total
         || scan.items.len() != scan.total.min(references::SAMPLE_LIMIT)
         || scan.truncated != (scan.total > scan.items.len())

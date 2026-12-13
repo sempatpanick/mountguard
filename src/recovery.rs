@@ -528,6 +528,9 @@ fn released(
 ) -> Result<(), &'static str> {
     let table = linux::table().map_err(|_| "mount table unavailable")?;
     let entries = mountinfo::parse(&table).map_err(|_| "invalid mount table")?;
+    if mount.recovery.check_namespaces && old.is_none() {
+        return Err("previous device unknown, cannot verify other namespaces");
+    }
     if let Some(device) = old
         && mountinfo::occupied(&entries, &mount.path, device)
     {
@@ -543,14 +546,19 @@ fn released(
     {
         crate::handoff::inactive(config, group).map_err(|_| "waiting for systemd group release")?;
     }
-    let refs =
-        crate::inspector::scan(config.use_inspector, &entries, old.into_iter()).map_err(|_| {
-            if config.use_inspector {
-                "inspector unavailable or scan failed, check socket and journal"
-            } else {
-                "process reference scan failed"
-            }
-        })?;
+    let refs = crate::inspector::scan(
+        config.use_inspector,
+        &entries,
+        old.into_iter(),
+        mount.recovery.check_namespaces,
+    )
+    .map_err(|_| {
+        if config.use_inspector {
+            "inspector unavailable or scan failed, check socket and journal"
+        } else {
+            "process reference scan failed"
+        }
+    })?;
     refs.require_release()?;
     if linux::table().as_ref() != Ok(&table) {
         return Err("mount table changed during release checks");
@@ -595,6 +603,9 @@ fn recover(
     };
     if mount.recovery.wait_for_release && released(config, mount, previous_device, false).is_err() {
         return Ok(Outcome::Attempted("host release changed, mount refused"));
+    }
+    if let Err(reason) = check_orphans(&mount.recovery, false) {
+        return Ok(Outcome::Attempted(reason));
     }
     if crate::ownership::check(config).is_err() {
         return Ok(Outcome::Attempted(

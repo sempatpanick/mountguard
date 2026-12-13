@@ -1,0 +1,11 @@
+[Unit]
+Description=Keep activation evidence for %i while MountGuard observes it
+# Ordering alone keeps a reference without pulling in a stopped target.
+After=%i
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/true
+RemainAfterExit=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=

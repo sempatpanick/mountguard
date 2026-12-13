@@ -174,6 +174,13 @@ pub fn run(config: &Config, conflicts: &[String], json: bool) -> Result<u8, Stri
             add("blocker", &s.name, &err)
         }
         if s.resume_after_loss {
+            for unit in &s.resume_services {
+                add(
+                    "info",
+                    unit,
+                    "verified mount-dependent service in the group resume request",
+                );
+            }
             for member in &s.allow_failed_stops {
                 add(
                     "review",
@@ -208,6 +215,7 @@ pub fn run(config: &Config, conflicts: &[String], json: bool) -> Result<u8, Stri
         config.use_inspector,
         &entries,
         reports.iter().filter_map(|r| r.device.as_deref()),
+        config.mounts.iter().any(|m| m.recovery.check_namespaces),
     ) {
         Ok(refs) => refs,
         Err(e) => {
@@ -270,7 +278,16 @@ pub fn run(config: &Config, conflicts: &[String], json: bool) -> Result<u8, Stri
             "review working directories and open files before testing release",
         )
     }
-    if refs.other_namespaces > 0 {
+    if refs.namespaces_checked {
+        add(
+            "review",
+            "processes",
+            &format!(
+                "other namespaces: {} processes with monitored mounts, {} matching references, verify release before remount",
+                refs.peer_mount_processes, refs.peer_references
+            ),
+        );
+    } else if refs.other_namespaces > 0 {
         add(
             "review",
             "processes",

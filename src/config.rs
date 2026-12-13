@@ -34,6 +34,8 @@ pub struct Service {
     pub resume_after_loss: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow_failed_stops: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resume_services: Vec<String>,
     #[serde(default)]
     pub members: Vec<String>,
     #[serde(default)]
@@ -71,6 +73,8 @@ pub struct Recovery {
     pub cleanup_stale: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub wait_for_release: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub check_namespaces: bool,
     pub check_orphans: bool,
     pub escalate_after_secs: Option<u64>,
     pub max_attempts: u32,
@@ -84,6 +88,7 @@ impl Default for Recovery {
             enabled: false,
             cleanup_stale: false,
             wait_for_release: false,
+            check_namespaces: false,
             check_orphans: false,
             escalate_after_secs: None,
             max_attempts: 3,
@@ -174,6 +179,11 @@ impl Config {
             {
                 return Err(format!("{name}: escalate_after_secs must be 1–604800"));
             }
+            if recovery.check_namespaces && !recovery.wait_for_release {
+                return Err(format!(
+                    "{name}: check_namespaces requires wait_for_release"
+                ));
+            }
             if recovery.wait_for_release
                 && (recovery.cleanup_stale || recovery.escalate_after_secs.is_none())
             {
@@ -198,6 +208,27 @@ impl Config {
                 return Err(format!(
                     "{name}: resume_after_loss requires manage and verify"
                 ));
+            }
+            for unit in &service.resume_services {
+                if !service.resume_after_loss
+                    || !service.members.iter().any(|m| m.ends_with(".mount"))
+                    || !valid_conflict_unit(unit)
+                    || !unit.ends_with(".service")
+                    || unit.ends_with("@.service")
+                    || matches!(
+                        unit.as_str(),
+                        "mountguard.service" | "mountguard-recovery.service"
+                    )
+                    || !members.insert(unit)
+                    || config
+                        .services
+                        .iter()
+                        .any(|s| s.backend == Backend::Systemd && s.name == *unit)
+                {
+                    return Err(format!(
+                        "{name}: resume_services needs distinct services, a mount member and resume_after_loss"
+                    ));
+                }
             }
             let mut exceptions = HashSet::new();
             for member in &service.allow_failed_stops {
@@ -348,10 +379,33 @@ mod tests {
     const SAMPLE: &str = include_str!("../examples/mountguard.toml");
 
     #[test]
+    fn require_bound_companions_and_host_release_checks() {
+        let base = include_str!("../examples/migration.toml");
+        let input = base.replace("archive-api.socket", "archive-log.mount");
+        let good = format!("{input}\nresume_services = ['sync.service']\n");
+        assert!(Config::parse(&good).is_ok());
+        for bad in [
+            good.replace("archive-log.mount", "archive-api.socket"),
+            good.replace("resume_after_loss = true", "resume_after_loss = false"),
+            good.replace("sync.service", "archive-api.service"),
+            good.replace("sync.service", "mountguard.service"),
+            good.replace("sync.service", "sync.timer"),
+            good.replace("sync.service", "*.service"),
+            good.replace("sync.service", "sync.service','sync.service"),
+            format!("conflict_units = ['sync.service']\n{good}"),
+            good.replace("wait_for_release = true", "check_namespaces = true"),
+        ] {
+            assert!(Config::parse(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn optional_host_checks_preserve_old_checkpoint_keys() {
         let previous = serde_json::to_string(&Config::parse(SAMPLE).unwrap()).unwrap();
         assert!(!previous.contains("conflict_units"));
         assert!(!previous.contains("use_inspector"));
+        assert!(!previous.contains("check_namespaces"));
+        assert!(!previous.contains("resume_services"));
         let input = format!("use_inspector=true\nconflict_units=['legacy.timer']\n{SAMPLE}");
         let c = Config::parse(&input).unwrap();
         assert!(c.use_inspector);

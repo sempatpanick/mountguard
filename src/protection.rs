@@ -118,7 +118,8 @@ fn check_members(target: &Service, running: bool, activation: Option<u64>) -> Re
     for member in &target.members {
         let exception =
             activation.filter(|stamp| *stamp > 0 && target.allow_failed_stops.contains(member));
-        let props = if exception.is_some() {
+        let draining = activation.is_some() && member.ends_with(".service");
+        let props = if draining {
             "--property=Id,LoadState,ActiveState,SubState,Result,MainPID,ControlPID,ControlGroup,Job,ExecMainCode,ExecMainStatus,ActiveEnterTimestampMonotonic,ActiveExitTimestampMonotonic"
         } else {
             "--property=Id,LoadState,ActiveState"
@@ -128,13 +129,63 @@ fn check_members(target: &Service, running: bool, activation: Option<u64>) -> Re
         let expected = if running { "active" } else { "inactive" };
         if fields.get("Id") != Some(&member.as_str())
             || fields.get("LoadState") != Some(&"loaded")
+            || (draining && !drained(&fields))
             || (fields.get("ActiveState") != Some(&expected)
                 && !exception.is_some_and(|stamp| drained_stop_failure(&fields, stamp)))
         {
             return Err(format!("{member} is not verified {expected}"));
         }
     }
+    for unit in &target.resume_services {
+        let output = run(
+            Backend::Systemd,
+            &[
+                "show",
+                "--all",
+                "--property=Id,LoadState,ActiveState,Job,Requires,After,RefuseManualStart,MainPID,ControlPID,ControlGroup",
+                "--",
+                unit,
+            ],
+        )?;
+        if !companion_ready(unit, &target.members, &output, running) {
+            return Err(format!(
+                "{unit} must match its expected state and require and follow a group mount"
+            ));
+        }
+    }
     Ok(())
+}
+
+// A service outside the group may be pulled down by a mount it requires.
+// Validate the same edge for stop ordering and for the resume transaction.
+fn companion_ready(unit: &str, members: &[String], output: &str, running: bool) -> bool {
+    let fields: HashMap<_, _> = output.lines().filter_map(|l| l.split_once('=')).collect();
+    let expected = if running { "active" } else { "inactive" };
+    fields.get("Id") == Some(&unit)
+        && fields.get("LoadState") == Some(&"loaded")
+        && fields.get("ActiveState") == Some(&expected)
+        && fields.get("Job") == Some(&"")
+        && fields.get("RefuseManualStart") == Some(&"no")
+        && (running || drained(&fields))
+        && members.iter().any(|m| {
+            m.ends_with(".mount")
+                && ["Requires", "After"].iter().all(|k| {
+                    fields
+                        .get(k)
+                        .is_some_and(|v| v.split_whitespace().any(|dep| dep == m))
+                })
+        })
+}
+
+fn drained(fields: &HashMap<&str, &str>) -> bool {
+    [
+        ("MainPID", "0"),
+        ("ControlPID", "0"),
+        ("ControlGroup", ""),
+        ("Job", ""),
+    ]
+    .iter()
+    .all(|(k, v)| fields.get(k) == Some(v))
 }
 
 // An explicitly listed service may have exited successfully and then
@@ -145,15 +196,12 @@ fn drained_stop_failure(fields: &HashMap<&str, &str>, stamp: u64) -> bool {
         ("ActiveState", "failed"),
         ("SubState", "failed"),
         ("Result", "exit-code"),
-        ("MainPID", "0"),
-        ("ControlPID", "0"),
-        ("ControlGroup", ""),
-        ("Job", ""),
         ("ExecMainCode", "1"),
         ("ExecMainStatus", "0"),
     ]
     .iter()
     .all(|(k, v)| fields.get(k) == Some(v))
+        && drained(fields)
         && timestamp("ActiveEnterTimestampMonotonic").is_some_and(|t| t > 0 && t <= stamp)
         && timestamp("ActiveExitTimestampMonotonic").is_some_and(|t| t >= stamp)
 }
@@ -337,7 +385,11 @@ fn change(
             &[action, "--timeout", "-1", "--", &current.id],
         )?;
     } else {
-        run(target.backend, &[action, "--", &current.id])?;
+        let mut args = vec![action, "--", current.id.as_str()];
+        if start && target.resume_after_loss {
+            args.extend(target.resume_services.iter().map(String::as_str));
+        }
+        run(target.backend, &args)?;
     }
     let after = inspect(target)?;
     if after.id != current.id || after.running != start {
@@ -526,10 +578,40 @@ mod tests {
             custom_target: false,
             resume_after_loss: false,
             allow_failed_stops: vec![],
+            resume_services: vec![],
             members: vec![],
             tcp_port: None,
             verify: false,
         }
+    }
+
+    #[test]
+    fn companion_must_follow_the_same_required_mount_and_drain() {
+        let units = ["store.mount".to_owned(), "other.mount".to_owned()];
+        let good = "Id=sync.service\nLoadState=loaded\nJob=\nRefuseManualStart=no\nActiveState=inactive\nRequires=store.mount\nAfter=store.mount\nMainPID=0\nControlPID=0\nControlGroup=";
+        let check = |text: &str| companion_ready("sync.service", &units, text, false);
+        assert!(check(good));
+        for bad in [
+            "Job=42",
+            "After=other.mount",
+            "Requires=store2.mount",
+            "Id=alias.service",
+            "ControlGroup=/system.slice/worker.service",
+            "MainPID=10",
+            "ControlPID=91",
+            "RefuseManualStart=yes",
+            "ActiveState=failed",
+        ] {
+            let key = bad.split_once('=').unwrap().0;
+            let prior = good.lines().find(|l| l.starts_with(key)).unwrap();
+            assert!(!check(&good.replace(prior, bad)), "{bad}");
+        }
+        assert!(companion_ready(
+            "sync.service",
+            &units,
+            &good.replace("inactive", "active"),
+            true
+        ));
     }
 
     #[test]

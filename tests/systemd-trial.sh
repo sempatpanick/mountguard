@@ -4,29 +4,35 @@ set -euo pipefail
 test "$(id -u)" = 0
 test "$2" = --disposable-vm
 mg=$(realpath "$1")
+retain=$(realpath packaging/systemd/mountguard-retain@.service)
 unset MOUNTGUARD_INVENTORY MOUNTGUARD_DISCORD_WEBHOOK_FILE
 dir=$(mktemp -d /run/mgtrial.XXXXXXXX)
 cd "$dir"
 uuid=$(cat /proc/sys/kernel/random/uuid)
 group="stack-$uuid.target"
 worker="stack-$uuid.service"
-pin="pin-$uuid.target"
+pin="mountguard-retain@$group.service"
+companion="sync-$uuid.service"
+mirror=$(systemd-escape --path --suffix=mount "$dir/mirror")
 legacy="legacy-$uuid.service"
 units=/run/systemd/system
 original=/etc/systemd/system/$legacy
 generator=/run/systemd/system-generators/mountguard-trial
 backing=/var/lib/mountguard-trial/generator
-for f in "$generator" "$backing" "$original" "$units/$worker" "$units/$pin" "$units/$group"; do
+for f in "$generator" "$backing" "$original" "$units/$worker" "$units/$pin" "$units/$group" "$units/$mirror" "$units/$companion"; do
     test ! -e "$f" && test ! -L "$f" || exit 1
 done
 loop=
 watcher=
+holder=
 cleanup() {
+    if test -n "$holder"; then kill "$holder" 2>/dev/null || true; fi
     if test -n "$watcher"; then
         kill "$watcher" 2>/dev/null || true
         wait "$watcher" 2>/dev/null || true
     fi
-    systemctl stop "$pin" "$group" "$worker" || true
+    systemctl stop "$pin" "$group" "$worker" "$companion" "$mirror" || true
+    rm -f "$units/$companion" "$units/$mirror"
     rm -f "$generator" "$backing" "$original" "$units/$group" "$units/$pin" "$units/$worker"
     systemctl daemon-reload
     if mountpoint -q pool/data; then umount pool/data; fi
@@ -51,10 +57,13 @@ echo "$uuid" >pool/data/proof
 sha256sum pool/data/proof >checks
 unit=$(systemd-escape --path --suffix=mount "$dir/pool/data")
 printf 'UUID=%s %s ext4 defaults,nodev,nosuid,noexec 0 0\n' "$uuid" "$dir/pool/data" >fstab
-printf '[Unit]\nWants=%s\nBindsTo=%s\nAfter=%s\n' "$worker" "$unit" "$unit" >"$units/$group"
+printf '[Unit]\nWants=%s %s\nBindsTo=%s\nAfter=%s\n' "$worker" "$mirror" "$unit" "$unit" >"$units/$group"
+mkdir mirror
+printf '[Unit]\nPartOf=%s\nRequires=%s\nAfter=%s\n[Mount]\nWhat=%s/pool/data\nWhere=%s/mirror\nOptions=bind\n' "$group" "$unit" "$unit" "$dir" "$dir" >"$units/$mirror"
+printf '[Unit]\nRequires=%s\nAfter=%s\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/bin/touch %s/mirror/resumed\n' "$mirror" "$mirror" "$dir" >"$units/$companion"
 # Leave the disk mounted across several polls after the target stops.
 printf '[Unit]\nPartOf=%s\nAfter=%s\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/bin/true\nExecStop=/usr/bin/sleep 4\nExecStop=/usr/bin/false\n' "$group" "$unit" >"$units/$worker"
-printf '[Unit]\nWants=%s\n' "$group" >"$units/$pin"
+cp "$retain" "$units/$pin"
 printf '[Service]\nType=oneshot\nExecStart=/usr/bin/touch %s/restored\n' "$dir" >"$original"
 sha256sum "$original" >>checks
 cat >policy <<CONFIG
@@ -67,11 +76,13 @@ filesystem = "ext4"
 [mounts.recovery]
 enabled = true
 wait_for_release = true
+check_namespaces = true
 escalate_after_secs = 90
 [[services]]
 backend = "systemd"
 name = "$group"
-members = ["$worker"]
+members = ["$worker", "$mirror"]
+resume_services = ["$companion"]
 mounts = ["volume"]
 custom_target = true
 manage = true
@@ -81,6 +92,11 @@ allow_failed_stops = ["$worker"]
 CONFIG
 systemctl daemon-reload
 systemctl start "$pin"
+test "$(systemctl show "$group" -p ActiveState --value)" = inactive
+systemctl start "$group"
+if "$mg" -c policy health; then exit 1; fi
+systemctl start "$companion"
+test -f pool/data/resumed
 findmnt -R "$dir/pool"
 "$mg" -c policy doctor
 "$mg" -c policy health
@@ -143,12 +159,27 @@ if mountpoint -q pool/data || grep -q 'observed systemd stop' log; then exit 1; 
 stop_watch
 echo 'Default policy refused a failed worker'
 mount -o nodev,nosuid,noexec "$loop" pool/data
-systemctl start "$group"
+systemctl start "$group" "$companion"
+rm pool/data/resumed
+# A private namespace keeps the old volume mounted without holding an open file.
+unshare --mount --propagation private sh -ec 'touch holding; exec sleep 120' &
+holder=$!
+for i in {1..50}; do test ! -f holding || break; sleep 0.1; done
+test -f holding
 start_watch policy state
 systemctl stop "$unit"
 wait_for 'observed systemd stop'
+wait_for 'waiting for old disk mounts or references in other namespaces'
+test "$(systemctl show "$companion" -p ActiveState --value)" = inactive
+if mountpoint -q pool/data; then exit 1; fi
+kill "$holder"
+wait "$holder" || test "$?" = 143
+holder=
 wait_for 'mount command completed'
 wait_for 'target: started'
+test -f pool/data/resumed
+systemctl is-active "$companion"
+echo 'Private namespace release, ordering-only retention and companion resume passed'
 "$mg" -c policy health
 sha256sum -c checks
 stop_watch

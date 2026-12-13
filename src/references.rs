@@ -22,6 +22,9 @@ pub struct Scan {
     pub permission_denied: usize,
     pub incomplete: usize,
     pub other_namespaces: usize,
+    pub namespaces_checked: bool,
+    pub peer_mount_processes: usize,
+    pub peer_references: usize,
     pub truncated: bool,
 }
 
@@ -54,6 +57,8 @@ impl Scan {
             Err("incomplete process scan, inspect manually")
         } else if self.detached_total > 0 {
             Err("detached disk references remain, inspect before recovery")
+        } else if self.peer_mount_processes > 0 || self.peer_references > 0 {
+            Err("waiting for old disk mounts or references in other namespaces")
         } else if self.total > 0 {
             Err("waiting for old disk references to close")
         } else {
@@ -114,11 +119,18 @@ fn transient(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH)
 }
 
-pub fn scan<'a>(entries: &[Entry], devices: impl Iterator<Item = &'a str>) -> io::Result<Scan> {
+pub fn scan<'a>(
+    entries: &[Entry],
+    devices: impl Iterator<Item = &'a str>,
+    check_namespaces: bool,
+) -> io::Result<Scan> {
     let devices: HashSet<_> = devices.collect();
     let visible: HashSet<_> = entries.iter().map(|e| (e.id, e.device.as_str())).collect();
     let own = fs::read_link("/proc/self/ns/mnt")?;
-    let mut out = Scan::default();
+    let mut out = Scan {
+        namespaces_checked: check_namespaces,
+        ..Scan::default()
+    };
     for proc in fs::read_dir("/proc")? {
         let proc = proc?;
         let Ok(pid) = proc.file_name().to_string_lossy().parse::<u32>() else {
@@ -126,9 +138,20 @@ pub fn scan<'a>(entries: &[Entry], devices: impl Iterator<Item = &'a str>) -> io
         };
         let base = proc.path();
         let mut inspect = || -> io::Result<()> {
-            if fs::read_link(base.join("ns/mnt"))? != own {
+            let ns = fs::read_link(base.join("ns/mnt"))?;
+            let peer = ns != own;
+            if peer {
                 out.other_namespaces += 1;
-                return Ok(());
+                if !check_namespaces {
+                    return Ok(());
+                }
+                // A private mount can survive without an open file. Read each
+                // process's own view, since chroot can limit visible mounts.
+                let raw = fs::read(base.join("mountinfo"))?;
+                let table = crate::mountinfo::parse(&raw).map_err(io::Error::other)?;
+                if table.iter().any(|e| devices.contains(e.device.as_str())) {
+                    out.peer_mount_processes += 1;
+                }
             }
             let mut visit = |kind: &str, path: &Path| -> io::Result<()> {
                 let (device, mount_id) = match identity(path) {
@@ -137,6 +160,14 @@ pub fn scan<'a>(entries: &[Entry], devices: impl Iterator<Item = &'a str>) -> io
                     Err(e) if transient(&e) => return Ok(()),
                     Err(e) => return Err(e),
                 };
+                if peer {
+                    // Mount IDs need not be visible from the host. Avoid
+                    // misclassifying unrelated private files as detached.
+                    if devices.contains(device.as_str()) {
+                        out.peer_references += 1;
+                    }
+                    return Ok(());
+                }
                 let detached = !visible.contains(&(mount_id, device.as_str()));
                 if detached || devices.contains(device.as_str()) {
                     out.record(Reference {
@@ -155,6 +186,9 @@ pub fn scan<'a>(entries: &[Entry], devices: impl Iterator<Item = &'a str>) -> io
             for fd in fs::read_dir(base.join("fd"))? {
                 visit("fd", &fd?.path())?
             }
+            if check_namespaces && fs::read_link(base.join("ns/mnt"))? != ns {
+                return Err(io::Error::other("mount namespace changed during scan"));
+            }
             Ok(())
         };
         if let Err(e) = inspect()
@@ -172,6 +206,20 @@ pub fn scan<'a>(entries: &[Entry], devices: impl Iterator<Item = &'a str>) -> io
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn private_mount_or_open_reference_blocks_release() {
+        let mut scan = Scan {
+            namespaces_checked: true,
+            other_namespaces: 1,
+            ..Scan::default()
+        };
+        assert!(scan.require_release().is_ok());
+        scan.peer_mount_processes = 1;
+        assert!(scan.require_release().is_err());
+        scan.peer_mount_processes = 0;
+        scan.peer_references = 1;
+        assert!(scan.require_release().is_err());
+    }
     #[test]
     fn detached_references_displace_ordinary_samples_without_losing_counts() {
         let mut scan = Scan::default();
