@@ -15,7 +15,8 @@ legacy="legacy-$uuid.service"
 units=/run/systemd/system
 original=/etc/systemd/system/$legacy
 generator=/run/systemd/system-generators/mountguard-trial
-for f in "$generator" "$original" "$units/$worker" "$units/$pin" "$units/$group"; do
+backing=/var/lib/mountguard-trial/generator
+for f in "$generator" "$backing" "$original" "$units/$worker" "$units/$pin" "$units/$group"; do
     test ! -e "$f" && test ! -L "$f" || exit 1
 done
 loop=
@@ -26,7 +27,7 @@ cleanup() {
         wait "$watcher" 2>/dev/null || true
     fi
     systemctl stop "$pin" "$group" "$worker" || true
-    rm -f "$generator" "$original" "$units/$group" "$units/$pin" "$units/$worker"
+    rm -f "$generator" "$backing" "$original" "$units/$group" "$units/$pin" "$units/$worker"
     systemctl daemon-reload
     if mountpoint -q pool/data; then umount pool/data; fi
     if mountpoint -q pool; then umount pool; fi
@@ -90,12 +91,17 @@ refused() {
     grep -q 'refusing control' refusal
 }
 refused
+"$mg" -c policy trial-generator --check --json
 "$mg" -c policy trial-generator >trial
 sh -n trial
 mkdir -p /run/systemd/system-generators
-install -m755 trial "$generator"
+mkdir -p -m700 /var/lib/mountguard-trial
+install -m700 trial "$backing"
+ln -s "$backing" "$generator"
+"$mg" -c policy trial-generator --check --json | jq -e '.registered and .staged'
 for _ in 1 2; do
     systemctl daemon-reload
+    systemctl show "$legacy" -p LoadState -p FragmentPath
     test "$(systemctl show "$legacy" -p LoadState --value)" = masked
 done
 if systemctl start "$legacy"; then exit 1; fi
@@ -149,6 +155,7 @@ stop_watch
 # Losing the runtime generator restores the original unit on reload.
 rm "$generator"
 systemctl daemon-reload
+"$mg" -c policy trial-generator --check --json | jq -e '.registered == false'
 refused
 systemctl start "$legacy"
 test -f restored

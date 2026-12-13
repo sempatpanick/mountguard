@@ -50,9 +50,14 @@ fn read_message(reader: impl Read) -> io::Result<Vec<u8>> {
 fn respond(input: &[u8]) -> Result<Scan, String> {
     let req: Request = serde_json::from_slice(input).map_err(|_| "invalid inspector request")?;
     let local = request(Vec::new()).map_err(|e| e.to_string())?;
-    if req.version != local.version || req.mount_ns != local.mount_ns || req.pid_ns != local.pid_ns
-    {
-        return Err("inspector version or namespace mismatch".into());
+    if req.version != local.version {
+        return Err(format!(
+            "inspector version mismatch: helper {}, use the same release for both binaries",
+            local.version
+        ));
+    }
+    if req.mount_ns != local.mount_ns || req.pid_ns != local.pid_ns {
+        return Err("inspector namespace mismatch: check PID and mount namespaces".into());
     }
     for device in &req.devices {
         if !device
@@ -109,7 +114,7 @@ pub fn scan<'a>(
     stream.shutdown(Shutdown::Write)?;
     let bytes = read_message(stream)?;
     let result: Result<Scan, String> = serde_json::from_slice(&bytes)?;
-    let scan = result.map_err(io::Error::other)?;
+    let scan = result.map_err(inspector_error)?;
     if scan.permission_denied > scan.incomplete
         || scan.detached_total > scan.total
         || scan.items.len() != scan.total.min(references::SAMPLE_LIMIT)
@@ -122,6 +127,16 @@ pub fn scan<'a>(
     Ok(scan)
 }
 
+fn inspector_error(error: String) -> io::Error {
+    let version = env!("CARGO_PKG_VERSION");
+    if error == "inspector version or namespace mismatch" {
+        return io::Error::other(format!(
+            "older inspector reported version or namespace mismatch, require helper {version} in the same PID and mount namespaces"
+        ));
+    }
+    io::Error::other(format!("controller {version}: {error}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,15 +144,18 @@ mod tests {
     #[test]
     fn only_accept_same_version_namespace_and_device_numbers() {
         let mut req = request(vec!["8:1".into()]).unwrap();
-        let check = |r: &Request| respond(&serde_json::to_vec(r).unwrap());
+        let check = |r: &Request| respond(&serde_json::to_vec(r).unwrap()).map(|_| ());
         req.mount_ns += 1;
-        assert!(check(&req).is_err());
+        assert!(check(&req).unwrap_err().contains("namespace mismatch"));
         req.mount_ns -= 1;
         req.pid_ns += 1;
-        assert!(check(&req).is_err());
+        assert!(check(&req).unwrap_err().contains("namespace mismatch"));
         req.pid_ns -= 1;
         req.version.clear();
-        assert!(check(&req).is_err());
+        let err = check(&req).unwrap_err();
+        assert!(err.contains("version mismatch") && err.contains(env!("CARGO_PKG_VERSION")));
+        let legacy = inspector_error("inspector version or namespace mismatch".into()).to_string();
+        assert!(legacy.contains("older inspector") && legacy.contains(env!("CARGO_PKG_VERSION")));
         req.version = env!("CARGO_PKG_VERSION").into();
         req.devices.push("/dev/anything".into());
         assert!(check(&req).is_err());

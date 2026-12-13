@@ -192,18 +192,42 @@ pub fn run(config: &Config, conflicts: &[String], json: bool) -> Result<u8, Stri
             )
         }
     }
+    if !config.conflict_units.is_empty() {
+        match crate::trial::check(config) {
+            Ok(plan) => add("info", "trial-generator", &plan.description()),
+            Err(reason) => add("blocker", "trial-generator", &reason),
+        }
+    }
     let source = if config.use_inspector {
         "systemd inspector"
     } else {
         "local procfs"
     };
     add("info", "processes", source);
-    let refs = inspector::scan(
+    let refs = match inspector::scan(
         config.use_inspector,
         &entries,
         reports.iter().filter_map(|r| r.device.as_deref()),
-    )
-    .map_err(|e| format!("{source} reference scan: {e}"))?;
+    ) {
+        Ok(refs) => refs,
+        Err(e) => {
+            let detail = format!("{source} reference scan: {e}");
+            add("blocker", "processes", &detail);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"result":"blocked", "error":detail,
+                    "findings":findings, "mounts":reports,"references":null})
+                );
+            } else {
+                eprintln!("Migration assessment incomplete");
+                for f in findings {
+                    eprintln!("{}  {}  {}", f.level, f.subject, f.detail);
+                }
+            }
+            return Ok(2);
+        }
+    };
     if refs.permission_denied > 0 {
         add(
             "blocker",

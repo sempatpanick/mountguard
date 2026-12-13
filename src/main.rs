@@ -31,6 +31,7 @@ mod references;
 mod stale;
 #[cfg(target_os = "linux")]
 mod state;
+mod trial;
 #[cfg(any(target_os = "linux", test))]
 mod watch;
 
@@ -66,7 +67,11 @@ enum Command {
     /// Print an example TOML configuration to stdout
     Init,
     /// Print a systemd generator for temporary masks of configured conflict units
-    TrialGenerator,
+    TrialGenerator {
+        /// Check the host and any staged script without executing it (Linux)
+        #[arg(long)]
+        check: bool,
+    },
     /// Validate a configuration without accessing storage
     Config {
         #[command(subcommand)]
@@ -171,24 +176,29 @@ fn run(cli: &Cli) -> Result<u8, String> {
     let input =
         fs::read_to_string(&cli.config).map_err(|e| format!("{}: {e}", cli.config.display()))?;
     let config = Config::parse(&input)?;
-    if matches!(cli.command, Command::TrialGenerator) {
-        if cli.json || config.conflict_units.is_empty() {
-            return Err(
-                "trial-generator requires conflict_units and produces shell script output only"
-                    .into(),
-            );
+    if let Command::TrialGenerator { check } = cli.command {
+        if config.conflict_units.is_empty() {
+            return Err("trial-generator requires conflict_units".into());
         }
-        // Config validation limits names to shell-safe unit characters. Emit
-        // only the reviewed list. Never source the policy or modify the host.
-        println!(
-            "#!/bin/sh\nset -eu\n# Install only under /run/systemd/system-generators for a supervised trial."
-        );
-        println!("test \"$0\" = /run/systemd/system-generators/mountguard-trial");
-        println!("test -n \"$2\"");
-        for unit in config.conflict_units {
-            println!("/usr/bin/ln -s /dev/null \"$2/{unit}\"");
+        if !check {
+            if cli.json {
+                return Err("trial-generator produces shell script output, remove --json".into());
+            }
+            print!("{}", trial::script(&config));
+            return Ok(0);
         }
-        return Ok(0);
+        #[cfg(not(target_os = "linux"))]
+        return Err("trial-generator --check requires Linux".into());
+        #[cfg(target_os = "linux")]
+        {
+            let plan = trial::check(&config)?;
+            if cli.json {
+                println!("{}", json!(plan));
+            } else {
+                println!("{}", plan.description());
+            }
+            return Ok(0);
+        }
     }
     if matches!(cli.command, Command::Config { .. }) {
         let count = config.mounts.len();

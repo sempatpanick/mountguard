@@ -72,7 +72,9 @@ rc=0
 unshare -m --propagation private "$mg" -c "$dir/helper" audit --json >"$dir/report" || rc=$?
 test "$rc" = 2
 grep -q 'namespace mismatch' "$dir/report"
+jq -e '.references == null and .result == "blocked" and any(.findings[]; .subject == "trial-generator")' "$dir/report"
 systemctl stop "$socket"
 audit helper 2
 grep -q 'systemd inspector reference scan' "$dir/report"
+jq -e '.references == null and any(.findings[]; .subject == "processes" and .level == "blocker")' "$dir/report"
 echo 'Isolated systemd inspector and recovery ownership checks passed'
