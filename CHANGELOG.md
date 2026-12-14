@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.0 — 2026-12-14
+
+- Add opt-in cleanup for allowlisted Docker rootfs overlays left on a disconnected volume. Verify the returning disk and systemd handoff before ordinary unmounts, then verify release across namespaces before recovery.
+- Check open references to selected OverlayFS devices. Support narrowly scoped failed service states and a second verified handoff if storage disappears during a workload start.
+
 ## 1.0.0 — 2026-12-14
 
 - Enable optional Linux disk checks per volume with [`io_timeout_secs`](docs/configuration.md#disk-io-health). A supervised process reads and verifies a 4 KiB marker with direct I/O. Existing configurations continue to check metadata only.

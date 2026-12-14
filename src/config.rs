@@ -35,6 +35,8 @@ pub struct Service {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow_failed_stops: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_loss_failures: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resume_services: Vec<String>,
     #[serde(default)]
     pub members: Vec<String>,
@@ -81,6 +83,8 @@ pub struct Recovery {
     pub enabled: bool,
     pub cleanup_stale: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cleanup_overlays: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub wait_for_release: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub check_namespaces: bool,
@@ -100,6 +104,7 @@ impl Default for Recovery {
         Self {
             enabled: false,
             cleanup_stale: false,
+            cleanup_overlays: false,
             wait_for_release: false,
             check_namespaces: false,
             check_orphans: false,
@@ -145,7 +150,7 @@ impl Config {
                     index + 1
                 ));
             }
-            if !names.insert(name.as_str()) {
+            if !names.insert(name.clone()) {
                 return Err(format!("duplicate mount name '{name}'"));
             }
             let path = &mount.path;
@@ -251,6 +256,23 @@ impl Config {
                 }
             }
             let mut exceptions = HashSet::new();
+            for member in &service.allow_loss_failures {
+                if !member.ends_with(".service")
+                    || !service.members.contains(member)
+                    || !exceptions.insert(member)
+                    || !service.resume_after_loss
+                    || !config.mounts.iter().any(|m| {
+                        m.recovery.cleanup_overlays
+                            && config
+                                .drain_group(&m.name)
+                                .is_some_and(|g| g.name == service.name)
+                    })
+                {
+                    return Err(format!(
+                        "{name}: allow_loss_failures needs a unique service in the overlay recovery group"
+                    ));
+                }
+            }
             for member in &service.allow_failed_stops {
                 if !service.resume_after_loss
                     || !member.ends_with(".service")
@@ -377,6 +399,29 @@ impl Config {
         let mut automatic = false;
         for mount in &config.mounts {
             let policy = &mount.recovery;
+            if policy.cleanup_overlays
+                && (policy.drain_containers.is_empty()
+                    || policy.escalate_after_secs.is_none_or(|secs| secs < 60)
+                    || mount.io_timeout_secs.is_none()
+                    || config
+                        .services
+                        .iter()
+                        .filter(|s| s.manage && s.mounts.contains(&mount.name))
+                        .count()
+                        != 1
+                    || config
+                        .drain_group(&mount.name)
+                        .is_none_or(|g| g.mounts.len() != 1)
+                    || !mount
+                        .path
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b)))
+            {
+                return Err(format!(
+                    "{}: cleanup_overlays needs a simple mount path, io_timeout_secs, drain_containers, a dedicated group and at least 60 seconds before pause",
+                    mount.name
+                ));
+            }
             if policy.auto_drain.is_some() {
                 if automatic
                     || policy.drain_containers.is_empty()
@@ -481,6 +526,31 @@ mod tests {
                 "\"docker.service\", \"docker.socket\", \"containerd.service\"",
             );
         let parsed = Config::parse(&input).unwrap();
+        let overlay = input
+            .replace(
+                "[mounts.recovery]",
+                "io_timeout_secs = 2\n[mounts.recovery]\ncleanup_overlays = true",
+            )
+            .replace(
+                "resume_after_loss = true",
+                "resume_after_loss = true\nallow_loss_failures = ['docker.service']",
+            );
+        assert!(
+            Config::parse(&overlay).unwrap().mounts[0]
+                .recovery
+                .cleanup_overlays
+        );
+        for bad in [
+            overlay.replace("io_timeout_secs = 2", ""),
+            overlay.replace("cleanup_overlays = true", ""),
+            overlay.replace("['docker.service']", "['other.service']"),
+            overlay.replace("['docker.service']", "['docker.socket']"),
+            overlay.replace("check_namespaces = true", "check_namespaces = false"),
+            overlay.replace("180", "59"),
+            overlay.replace(&id, ""),
+        ] {
+            assert!(Config::parse(&bad).is_err(), "{bad}");
+        }
         assert_eq!(parsed.mounts[0].recovery.auto_drain, None);
         let automatic = input.replace(
             "drain_containers =",

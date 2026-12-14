@@ -69,7 +69,7 @@ fn inode(path: &str) -> Result<u64, String> {
         .map_err(|e| format!("{path}: {e}"))
 }
 
-fn host() -> Result<(), String> {
+pub(crate) fn host() -> Result<(), String> {
     // SAFETY: geteuid has no arguments or preconditions.
     if unsafe { libc::geteuid() } != 0 {
         return Err("drain requires host root".into());

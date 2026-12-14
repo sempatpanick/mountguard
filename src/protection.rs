@@ -123,9 +123,9 @@ fn check_members(target: &Service, running: bool, activation: Option<u64>) -> Re
             activation.filter(|stamp| *stamp > 0 && target.allow_failed_stops.contains(member));
         let draining = activation.is_some() && member.ends_with(".service");
         let props = if draining {
-            "--property=Id,LoadState,ActiveState,SubState,Result,MainPID,ControlPID,ControlGroup,Job,ExecMainCode,ExecMainStatus,ActiveEnterTimestampMonotonic,ActiveExitTimestampMonotonic"
+            "--property=Id,LoadState,ActiveState,SubState,Result,MainPID,ControlPID,ControlGroup,Job,ExecMainCode,ExecMainStatus,ActiveEnterTimestampMonotonic,ActiveExitTimestampMonotonic,ExecMainExitTimestampMonotonic"
         } else {
-            "--property=Id,LoadState,ActiveState"
+            "--property=Id,LoadState,ActiveState,Job"
         };
         let output = run(Backend::Systemd, &["show", "--all", props, "--", member])?;
         let fields: HashMap<_, _> = output.lines().filter_map(|l| l.split_once('=')).collect();
@@ -133,7 +133,12 @@ fn check_members(target: &Service, running: bool, activation: Option<u64>) -> Re
         if fields.get("Id") != Some(&member.as_str())
             || fields.get("LoadState") != Some(&"loaded")
             || (draining && !drained(&fields))
+            || (activation.is_some() && fields.get("Job") != Some(&""))
             || (fields.get("ActiveState") != Some(&expected)
+                && !activation.is_some_and(|stamp| {
+                    target.allow_loss_failures.contains(member)
+                        && loss_failure(member, &fields, stamp)
+                })
                 && !exception.is_some_and(|stamp| drained_stop_failure(&fields, stamp)))
         {
             return Err(format!("{member} is not verified {expected}"));
@@ -178,6 +183,24 @@ fn companion_ready(unit: &str, members: &[String], output: &str, running: bool) 
                         .is_some_and(|v| v.split_whitespace().any(|dep| dep == m))
                 })
         })
+}
+
+fn loss_failure(member: &str, fields: &HashMap<&str, &str>, stamp: u64) -> bool {
+    let get = |key| fields.get(key).copied();
+    stamp > 0
+        && drained(fields)
+        && get("ActiveState") == Some("failed")
+        && get("SubState") == Some("failed")
+        && get("ExecMainExitTimestampMonotonic")
+            .and_then(|s| s.parse::<u64>().ok())
+            .is_some_and(|exit| exit >= stamp)
+        && match (get("Result"), get("ExecMainCode"), get("ExecMainStatus")) {
+            (Some("signal"), Some("2"), Some("7")) | (Some("core-dump"), Some("3"), Some("7")) => {
+                true
+            }
+            (Some("exit-code"), Some("1"), Some("1")) => member == "docker.service",
+            _ => false,
+        }
 }
 
 fn drained(fields: &HashMap<&str, &str>) -> bool {
@@ -370,6 +393,7 @@ fn change(
     config: &Config,
     target: &Service,
     stopped_id: Option<&str>,
+    starting: &mut Option<u64>,
     recheck: impl FnOnce() -> bool,
 ) -> Result<Option<String>, String> {
     let current = inspect(target)?;
@@ -405,6 +429,7 @@ fn change(
         let mut args = vec![action, "--", current.id.as_str()];
         if start && target.resume_after_loss {
             args.extend(target.resume_services.iter().map(String::as_str));
+            *starting = stopped_id.and_then(|id| id.parse().ok());
         }
         run(target.backend, &args)?;
     }
@@ -419,6 +444,7 @@ fn change(
 #[derive(Default)]
 pub struct Controller {
     pub evidence: crate::handoff::Evidence,
+    interrupted: HashSet<String>,
     pending: HashSet<String>,
     // Only confirmed stops are resumable, optionally across a same-boot restart.
     store: Option<crate::state::Store>,
@@ -533,6 +559,14 @@ impl Controller {
                         });
                     }
                     Ok(None) => {
+                        if state == Health::Verified
+                            && self
+                                .evidence
+                                .witnessed(service, &service.mounts[0])
+                                .is_some()
+                        {
+                            self.interrupted.remove(&label);
+                        }
                         self.pending.remove(&label);
                     }
                     Err(error) => {
@@ -558,8 +592,9 @@ impl Controller {
                 remaining.remove(&service.label());
                 store.save("services.json", &(&self.boot, remaining))?;
             }
+            let mut starting = None;
             let result = self.step(service, state, dry_run, |id| {
-                change(config, service, id, || {
+                change(config, service, id, &mut starting, || {
                     let required = if id.is_some() {
                         Health::Verified
                     } else {
@@ -568,6 +603,27 @@ impl Controller {
                     crate::snapshot(config).is_ok_and(|fresh| health(service, &fresh) == required)
                 })
             });
+            // Never retry an ordinary start failure. If the disk vanished
+            // inside systemctl start, require another full stop handoff.
+            if result.is_err()
+                && let Some(stamp) = starting
+                && !self.interrupted.contains(&label)
+                && config
+                    .mounts
+                    .iter()
+                    .any(|m| m.recovery.cleanup_overlays && service.mounts.contains(&m.name))
+                && let Ok(fresh) = crate::snapshot(config)
+                && self.evidence.interrupted(service, stamp, &fresh)
+            {
+                self.interrupted.insert(label.clone());
+                let action = "storage lost during start, awaiting verified stop";
+                eprintln!("mountguard: {label}: {action}");
+                events.record(Kind::Service {
+                    target: &label,
+                    action,
+                });
+                continue;
+            }
             if matches!(result, Ok(Some("stopped")))
                 && let Some(store) = &self.store
             {
@@ -596,6 +652,43 @@ impl Controller {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_drained_failures_from_the_lost_activation_qualify() {
+        let mut fields = HashMap::from([
+            ("MainPID", "0"),
+            ("ControlPID", "0"),
+            ("ControlGroup", ""),
+            ("Job", ""),
+            ("SubState", "failed"),
+            ("ActiveState", "failed"),
+            ("Result", "signal"),
+            ("ExecMainCode", "2"),
+            ("ExecMainStatus", "7"),
+            ("ExecMainExitTimestampMonotonic", "50"),
+        ]);
+        assert!(loss_failure("worker.service", &fields, 42));
+        for (key, value) in [
+            ("Job", "4"),
+            ("ControlGroup", "busy"),
+            ("ExecMainStatus", "9"),
+            ("ExecMainExitTimestampMonotonic", "41"),
+            ("MainPID", "15"),
+            ("Result", "timeout"),
+        ] {
+            let mut bad = fields.clone();
+            bad.insert(key, value);
+            assert!(!loss_failure("worker.service", &bad, 42));
+        }
+        fields.extend([
+            ("Result", "exit-code"),
+            ("ExecMainCode", "1"),
+            ("ExecMainStatus", "1"),
+        ]);
+        assert!(loss_failure("docker.service", &fields, 42));
+        assert!(!loss_failure("worker.service", &fields, 42));
+        assert!(!loss_failure("docker.service", &fields, 0));
+    }
+
     fn service() -> Service {
         Service {
             name: "worker".into(),
@@ -605,6 +698,7 @@ mod tests {
             custom_target: false,
             resume_after_loss: false,
             allow_failed_stops: vec![],
+            allow_loss_failures: vec![],
             resume_services: vec![],
             members: vec![],
             tcp_port: None,

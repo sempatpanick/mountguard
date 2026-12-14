@@ -261,6 +261,53 @@ impl Controller {
                 continue;
             }
             if policy.wait_for_release && report.state == State::DeviceMissing {
+                if policy.cleanup_overlays && !dry {
+                    let prepared = (|| {
+                        let prior = self
+                            .witnesses
+                            .get(name)
+                            .ok_or("no healthy overlay mount witness")?;
+                        let group = config.drain_group(name).ok_or("missing Docker group")?;
+                        let stamp = services
+                            .witnessed(group, name)
+                            .filter(|_| services.stop_recorded(group))
+                            .ok_or("waiting for verified Docker group stop")?;
+                        if now_secs().saturating_sub(saved.since) < 15 {
+                            return Err("waiting for Docker mounts to settle");
+                        }
+                        let deadline = policy
+                            .escalate_after_secs
+                            .map(|s| saved.since.saturating_add(s));
+                        crate::overlay::Plan::prepare(config, mount, prior, stamp, deadline)
+                    })();
+                    let plan = match prepared {
+                        Ok(plan) => plan,
+                        Err(reason) => {
+                            if incident.blocked.replace(reason) != Some(reason) {
+                                announce(events, mount, incident.attempts, reason, None);
+                            }
+                            sooner(&mut schedule, Duration::from_secs(3));
+                            continue;
+                        }
+                    };
+                    // A crash or partial cleanup must not authorize another unmount.
+                    saved.paused = true;
+                    let attempts = incident.attempts;
+                    self.checkpoint()?;
+                    let action = match plan.release() {
+                        Ok(()) => {
+                            self.saved.get_mut(name).unwrap().paused = false;
+                            self.checkpoint()?;
+                            schedule.verify = true;
+                            sooner(&mut schedule, Duration::from_secs(1));
+                            "released stale Docker overlays and parent"
+                        }
+                        Err(reason) => reason,
+                    };
+                    self.witnesses.remove(name);
+                    announce(events, mount, attempts, action, None);
+                    continue;
+                }
                 let action = "waiting for host to release stale mount, propagation unchanged";
                 if incident.blocked.replace(action) != Some(action) {
                     announce(events, mount, incident.attempts, action, None)
@@ -359,6 +406,17 @@ impl Controller {
                 }
                 self.incidents.remove(&mount.name);
                 changed |= self.saved.remove(&mount.name).is_some();
+                if mount.recovery.cleanup_overlays
+                    && let (Some(id), Some(device)) = (report.mount_id, &report.device)
+                {
+                    self.witnesses.insert(
+                        mount.name.clone(),
+                        stale::Witness {
+                            id,
+                            device: device.clone(),
+                        },
+                    );
+                }
                 if mount.recovery.enabled && mount.recovery.cleanup_stale {
                     self.witnesses.remove(&mount.name);
                     if let Some(w) = stale::witness(mount) {
@@ -478,7 +536,7 @@ pub fn options<'a>(fstab: &'a str, mount: &Mount) -> Result<&'a str, &'static st
     found.ok_or("no matching UUID entry in /etc/fstab")
 }
 
-fn device(mount: &Mount) -> Result<(PathBuf, String), &'static str> {
+pub(crate) fn device(mount: &Mount) -> Result<(PathBuf, String), &'static str> {
     let link = Path::new("/dev/disk/by-uuid").join(&mount.uuid);
     let source = fs::canonicalize(&link).map_err(|_| "waiting for expected UUID device")?;
     let meta = fs::metadata(&source).map_err(|_| "device unavailable")?;
@@ -558,6 +616,14 @@ fn signature(data: &[u8], mount: &Mount) -> bool {
     uuid == Some(&mount.uuid) && filesystem == Some(&mount.filesystem)
 }
 
+pub(crate) fn probe(source: &Path, mount: &Mount) -> bool {
+    tool("/usr/sbin/blkid")
+        .args(["-p", "-o", "export", "-s", "UUID", "-s", "TYPE"])
+        .arg(source)
+        .output()
+        .is_ok_and(|out| out.status.success() && signature(&out.stdout, mount))
+}
+
 // Host-owned release leaves propagation untouched. Never mount over old
 // references even if the returning device has a different major:minor.
 fn released(
@@ -628,11 +694,7 @@ fn recover(
     }
     check_orphans(&mount.recovery, dry)?;
     reserve()?;
-    let probe = tool("/usr/sbin/blkid")
-        .args(["-p", "-o", "export", "-s", "UUID", "-s", "TYPE"])
-        .arg(&source)
-        .output();
-    if !probe.is_ok_and(|out| out.status.success() && signature(&out.stdout, mount)) {
+    if !probe(&source, mount) {
         return Ok(Outcome::Attempted(
             "filesystem probe failed or identity mismatch, mount refused",
         ));

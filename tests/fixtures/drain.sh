@@ -63,6 +63,12 @@ case "$*" in
     *' start -- mountguard-stack.target')
         test ! -d "/proc/$(cat init.pid)"
         cmp proof data/.mountguard-probe
+        if test -f interrupt-start; then
+            # Lose the replacement mount before the target reaches active.
+            mv interrupt-start interrupted
+            umount "$PWD/data"
+            exit 1
+        fi
         echo started >>actions
         echo active >status ;;
     *) exit 4 ;;
@@ -91,6 +97,19 @@ manage=true
 verify=true
 resume_after_loss=true
 CONFIG
+overlay_flag=
+if test -n "${spare:-}"; then
+    sed -i '/^enabled=true/a cleanup_overlays=true' policy
+    overlay_flag=--cleanup-overlays
+    touch interrupt-start
+    layers="$dir/data/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots"
+    rootfs="$dir/data/docker/rootfs/overlayfs/$id"
+    mkdir -p "$layers/1/fs" "$layers/2/fs" "$layers/2/work" "$rootfs"
+    mount -t overlay overlay -o "lowerdir=$layers/1/fs,upperdir=$layers/2/fs,workdir=$layers/2/work" "$rootfs"
+    old=$(awk -v p="$dir/data" '$5==p {print $3}' /proc/self/mountinfo)
+    mid=$(awk -v p="$dir/data" '$5==p {print $1}' /proc/self/mountinfo)
+    mkdir "empty/$((0x$spare_major)):$((0x$spare_minor))"
+fi
 drain() {
     "$mg" -c policy drain --container "$id" --state-dir "$dir/recorded" "$@"
 }
@@ -107,7 +126,7 @@ wait_log() {
     cat journal reports
     return 1
 }
-"$mg" -c policy watch --recover --manage-services --auto-drain force \
+"$mg" -c policy watch --recover --manage-services --auto-drain force $overlay_flag \
     --interval 1 --state-dir "$dir/state" --json >reports 2>journal &
 watcher=$!
 wait_log 'automatic drain armed'
@@ -136,13 +155,43 @@ test "$(grep -c 'sent SIGKILL' journal)" = 1
 wait_log 'observed systemd stop'
 # Host release and late disk return. The workload must only resume once,
 # after the marker has been read back on the remounted filesystem.
-umount data
-umount /sys/dev/block
+if test -n "${spare:-}"; then
+    preview() {
+        "$mg" -c policy release-overlays --mount test --mount-id "$mid" --device "$old" --activation "$1"
+    }
+    sleep 90 8<"$rootfs" &
+    holder=$!
+    for _ in $(seq 1 20); do test ! -d "/proc/$holder/fd/8" || break; sleep 0.1; done
+    test -d "/proc/$holder/fd/8"
+    ln -sf "$spare" "/dev/disk/by-uuid/$uuid"
+    if preview 42 2>busy; then exit 1; fi
+    grep -q 'waiting for old disk references to close' busy
+    mountpoint -q "$rootfs"
+    kill "$holder"
+    wait "$holder" || test "$?" = 143
+    if preview 43 2>wrong; then exit 1; fi
+    grep -q 'activation changed' wrong
+    preview 42 >planned
+    grep -q 'would release' planned
+    mountpoint -q "$rootfs"
+    wait_log 'released stale Docker overlays and parent'
+    wait_log 'storage lost during start, awaiting verified stop'
+else
+    umount data
+    umount /sys/dev/block
+fi
 wait_log 'target: started'
 kill "$watcher"
 wait "$watcher" || test "$?" = 143
 watcher=
 test "$(cat actions)" = started
+if test -n "${spare:-}"; then
+    test -f interrupted
+    test "$(grep -c 'observed systemd stop' journal)" = 2
+    test ! -e "$rootfs"
+    "$mg" -c policy check
+    echo 'Guarded Docker overlay cleanup, interrupted startup and reconnect passed'
+fi
 kill -0 "$peer"
 kill "$peer"
 wait "$peer" || test "$?" = 143

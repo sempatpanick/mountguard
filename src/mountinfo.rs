@@ -5,6 +5,8 @@ pub struct Entry {
     pub id: u64,
     #[cfg(target_os = "linux")]
     pub shared: bool,
+    #[cfg(target_os = "linux")]
+    pub overlay_options: Option<Vec<u8>>,
     pub parent: u64,
     pub path: Vec<u8>,
     pub device: String,
@@ -100,11 +102,15 @@ fn parse_line(line: &[u8]) -> Option<Entry> {
         return None;
     }
     let _source = fields.next()?;
-    let super_ro = read_only(fields.next()?)?;
+    let options = fields.next()?;
+    let super_ro = read_only(options)?;
     Some(Entry {
         id,
         #[cfg(target_os = "linux")]
         shared,
+        #[cfg(target_os = "linux")]
+        overlay_options: (filesystem == "overlay" && _source == b"overlay")
+            .then(|| options.to_vec()),
         parent,
         path,
         device,

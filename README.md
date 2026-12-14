@@ -54,6 +54,7 @@ Configuration validation works on Windows too. Live diagnostics require Linux wi
 | `orphans` | Report suspected Docker and containerd leftovers on the host |
 | `drain` | Linux only. [Check, record or manually drain](docs/docker-drain.md) one authorized Docker container after device loss |
 | `health` | Check configured disk probes and applications with their required storage |
+| `release-overlays` | Preview [guarded Docker overlay cleanup](docs/docker-drain.md#leftover-docker-overlays) on Linux. Applying it requires pinned identities and `--apply` |
 | `watch` | Print the first snapshot and subsequent changes |
 
 Use `-c FILE` or `--config FILE` to override `/etc/mountguard/config.toml`. JSON is available for diagnostics and `trial-generator --check`. Omit `--json` when printing TOML or a generator script.

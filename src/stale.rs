@@ -8,8 +8,8 @@ use std::{ffi::CString, fs, os::unix::fs::MetadataExt, path::Path};
 
 #[derive(Debug, PartialEq)]
 pub struct Witness {
-    id: u64,
-    device: String,
+    pub(crate) id: u64,
+    pub(crate) device: String,
 }
 
 // A saved retry counter never authorizes an unmount. Require positive evidence

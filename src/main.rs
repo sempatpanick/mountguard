@@ -24,6 +24,8 @@ mod mountinfo;
 #[cfg(target_os = "linux")]
 mod orphans;
 #[cfg(target_os = "linux")]
+mod overlay;
+#[cfg(target_os = "linux")]
 mod ownership;
 #[cfg(target_os = "linux")]
 mod protection;
@@ -71,6 +73,9 @@ enum Command {
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
     InspectReferences,
+    /// Preview or release a pinned stale Docker mount tree after controller downtime
+    #[cfg(target_os = "linux")]
+    ReleaseOverlays(overlay::Options),
     /// Print an example TOML configuration to stdout
     Init,
     /// Print a systemd generator for temporary masks of configured conflict units
@@ -138,6 +143,9 @@ enum Command {
         /// Permit normal unmount only for specifically enabled stale targets
         #[arg(long, requires = "recover")]
         cleanup_stale: bool,
+        /// Permit guarded Docker overlay cleanup for explicitly configured mounts
+        #[arg(long, requires_all = ["recover", "manage_services", "state_dir"])]
+        cleanup_overlays: bool,
         /// Authorize unattended Docker drain with the matching mount policy
         #[cfg(target_os = "linux")]
         #[arg(long, value_enum, requires_all = ["recover", "manage_services", "state_dir"])]
@@ -299,6 +307,9 @@ fn snapshot(config: &Config) -> Result<Vec<diagnostics::Report<'_>>, String> {
 #[cfg(target_os = "linux")]
 fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
     use std::io::{self, Write};
+    if let Command::ReleaseOverlays(options) = &cli.command {
+        return overlay::run(config, options, cli.json);
+    }
     if let Command::Drain(options) = &cli.command {
         return drain::run(config, options, cli.json);
     }
@@ -333,6 +344,7 @@ fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
         recover,
         state_dir,
         cleanup_stale,
+        cleanup_overlays,
         auto_drain,
     } = &cli.command
     {
@@ -343,6 +355,11 @@ fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
         }
         if *recover && !config.mounts.iter().any(|m| m.recovery.enabled) {
             return Err("--recover requires at least one enabled mount recovery policy".into());
+        }
+        if (*recover || *manage_services)
+            && *cleanup_overlays != config.mounts.iter().any(|m| m.recovery.cleanup_overlays)
+        {
+            return Err("watch --cleanup-overlays must match the cleanup_overlays policy".into());
         }
         if *cleanup_stale
             && !config

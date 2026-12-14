@@ -26,6 +26,8 @@ pub struct Report<'a> {
     pub expected_filesystem: &'a str,
     pub filesystem: Option<String>,
     pub device: Option<String>,
+    #[serde(skip)]
+    pub mount_id: Option<u64>,
     pub read_only: Option<bool>,
     pub state: State,
     pub detail: String,
@@ -51,6 +53,7 @@ pub fn inspect<'a>(
         expected_filesystem: &mount.filesystem,
         filesystem: None,
         device: None,
+        mount_id: None,
         read_only: None,
         state: State::Unknown,
         detail: String::new(),
@@ -69,6 +72,7 @@ pub fn inspect<'a>(
         Ok(Some(entry)) => entry,
     };
     report.device = Some(entry.device.clone());
+    report.mount_id = Some(entry.id);
     report.filesystem = Some(entry.filesystem.clone());
     report.read_only = Some(entry.read_only);
     (report.state, report.detail) = if entry.filesystem != mount.filesystem {

@@ -182,6 +182,7 @@ mod tests {
             expected_filesystem: "ext4",
             filesystem: None,
             device: None,
+            mount_id: None,
             read_only: None,
             state,
             detail: "sensitive".into(),

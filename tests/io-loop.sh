@@ -39,6 +39,7 @@ cleanup() {
     fi
     if mountpoint -q data; then umount data; fi
     if test -n "$mapping"; then dmsetup remove "$mapping"; fi
+    if test -n "${spare:-}"; then losetup -d "$spare"; fi
     losetup -d "$loop"
 }
 trap cleanup EXIT
@@ -55,10 +56,26 @@ mount -o noatime,nodev,nosuid "$device" data
 if test -z "$mapping"; then
     major=$(stat -Lc %t "$device")
     minor=$(stat -Lc %T "$device")
+    if test "$3" = --drain && test "${MG_OVERLAYS:-}" = yes; then
+        # Model a reconnect on a different device number. Both images and
+        # their random UUID exist only for this disposable test.
+        truncate -s 128M replacement
+        mkfs.ext4 -q -U "$uuid" replacement
+        spare=$(losetup --find --show "$dir/replacement")
+        spare_major=$(stat -Lc %t "$spare")
+        spare_minor=$(stat -Lc %T "$spare")
+        mkdir returned
+        mount "$spare" returned
+        printf '%4096s' ' ' | tr ' ' M >returned/.mountguard-probe
+        umount returned
+    fi
     mount -t tmpfs -o mode=0755 tmpfs /dev
     mknod -m 666 /dev/null c 1 3
     mknod -m 444 /dev/urandom c 1 9
     mknod "$loop" b "$((0x$major))" "$((0x$minor))"
+    if test -n "${spare:-}"; then
+        mknod "$spare" b "$((0x$spare_major))" "$((0x$spare_minor))"
+    fi
     mkdir -p /dev/disk/by-uuid
     ln -s "$loop" "/dev/disk/by-uuid/$uuid"
     mount -t tmpfs -o mode=0755 tmpfs /run

@@ -63,7 +63,8 @@ fn activation(target: &Service, running: bool) -> Result<u64, String> {
         Backend::Systemd,
         &[
             "show",
-            "--property=Id,LoadState,ActiveState,ActiveEnterTimestampMonotonic",
+            "--all",
+            "--property=Id,LoadState,ActiveState,ActiveEnterTimestampMonotonic,Job",
             "--",
             &target.name,
         ],
@@ -73,6 +74,7 @@ fn activation(target: &Service, running: bool) -> Result<u64, String> {
     if props.get("Id") != Some(&target.name.as_str())
         || props.get("LoadState") != Some(&"loaded")
         || props.get("ActiveState") != Some(&state)
+        || (!running && props.get("Job") != Some(&""))
     {
         return Err(format!("{} is not verified {state}", target.name));
     }
@@ -141,6 +143,25 @@ fn active_group(target: &Service) -> Result<u64, String> {
 pub struct Evidence(HashMap<String, Witness>);
 
 impl Evidence {
+    // A start that lost its disk before reaching active can still refer to
+    // the previous activation. Only carry it into a freshly observed loss.
+    pub fn interrupted(&mut self, target: &Service, stamp: u64, reports: &[Report<'_>]) -> bool {
+        let [name] = target.mounts.as_slice() else {
+            return false;
+        };
+        if stamp == 0 || storage(target, reports) != Storage::Lost {
+            return false;
+        }
+        self.0.insert(
+            target.label(),
+            Witness {
+                stamp,
+                stopping: Some(name.clone()),
+            },
+        );
+        true
+    }
+
     pub fn witnessed(&self, target: &Service, mount: &str) -> Option<u64> {
         let prior = self.0.get(&target.label())?;
         prior
@@ -282,6 +303,11 @@ mod tests {
             stopping: Some("archive".into()),
         };
         assert!(pending.covers(std::slice::from_ref(&report)));
+        let mut retry = Evidence::default();
+        assert!(!retry.interrupted(target, 0, std::slice::from_ref(&report)));
+        assert!(retry.interrupted(target, 42, std::slice::from_ref(&report)));
+        assert_eq!(retry.witnessed(target, "archive"), Some(42));
+        assert_eq!(retry.witnessed(target, "other"), None);
         pending.stopping = Some("different".into());
         assert!(!pending.covers(std::slice::from_ref(&report)));
         assert!(
@@ -299,6 +325,7 @@ mod tests {
             State::ReadOnly,
         ] {
             report.state = state;
+            assert!(!Evidence::default().interrupted(target, 42, std::slice::from_ref(&report)));
             assert_eq!(
                 storage(target, std::slice::from_ref(&report)),
                 Storage::Unsafe

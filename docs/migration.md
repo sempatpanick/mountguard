@@ -137,6 +137,8 @@ Use `wait_for_release = true` under `[mounts.recovery]` when the host is respons
 
 Use procfs permissions appropriate to the host. The hardened recovery unit may lack permission to inspect other users' processes. Review those limits in a disposable environment before deployment. Do not grant privileges to the observation service. A dry run skips live group and process checks.
 
+If Docker leaves rootfs overlays under the lost mount, a separate [overlay cleanup policy](docker-drain.md#leftover-docker-overlays) can handle that specific topology after the device returns. The default is still to wait.
+
 ## Reuse an existing systemd group
 
 Declare the exact target name and all its members. Set `custom_target = true` for a local target outside the default `mountguard-*.target` convention. The loaded fragment must match the exact name under `/etc/systemd/system` or `/run/systemd/system`. Vendor fragments, aliases, reserved system targets and membership mismatches are refused. Use dedicated workload groups and review indirect dependencies, including any units the group can unmount.

@@ -68,6 +68,7 @@ mod tests {
             expected_filesystem: "ext4",
             filesystem: Some("ext4".into()),
             device: Some("8:1".into()),
+            mount_id: Some(12),
             read_only: Some(false),
             state,
             detail: String::new(),

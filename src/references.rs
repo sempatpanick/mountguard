@@ -51,13 +51,22 @@ impl Scan {
     }
 
     pub fn require_release(&self) -> Result<(), &'static str> {
+        self.require_idle()?;
+        if self.peer_mount_processes > 0 {
+            return Err("waiting for old disk mounts or references in other namespaces");
+        }
+        Ok(())
+    }
+
+    // Shared copies may still be visible until a normal host unmount propagates.
+    pub fn require_idle(&self) -> Result<(), &'static str> {
         if self.permission_denied > 0 {
             Err("process inspection denied, check procfs permissions or inspector")
         } else if self.incomplete > 0 {
             Err("incomplete process scan, inspect manually")
         } else if self.detached_total > 0 {
             Err("detached disk references remain, inspect before recovery")
-        } else if self.peer_mount_processes > 0 || self.peer_references > 0 {
+        } else if self.peer_references > 0 {
             Err("waiting for old disk mounts or references in other namespaces")
         } else if self.total > 0 {
             Err("waiting for old disk references to close")
@@ -85,7 +94,7 @@ impl Scan {
     }
 }
 
-fn identity(path: &Path) -> io::Result<Option<(String, u64)>> {
+fn identity(path: &Path) -> io::Result<(String, u64)> {
     let path = CString::new(path.as_os_str().as_encoded_bytes())?;
     // SAFETY: the kernel receives a live NUL-terminated proc path and a
     // writable statx buffer. Use the syscall on both glibc and musl.
@@ -106,13 +115,10 @@ fn identity(path: &Path) -> io::Result<Option<(String, u64)>> {
     if meta.stx_mask & libc::STATX_MNT_ID == 0 {
         return Err(io::Error::other("kernel lacks mount IDs"));
     }
-    if meta.stx_dev_major == 0 {
-        return Ok(None);
-    }
-    Ok(Some((
+    Ok((
         format!("{}:{}", meta.stx_dev_major, meta.stx_dev_minor),
         meta.stx_mnt_id,
-    )))
+    ))
 }
 
 fn transient(e: &io::Error) -> bool {
@@ -155,11 +161,15 @@ pub fn scan<'a>(
             }
             let mut visit = |kind: &str, path: &Path| -> io::Result<()> {
                 let (device, mount_id) = match identity(path) {
-                    Ok(Some(pair)) => pair,
-                    Ok(None) => return Ok(()),
+                    Ok(pair) => pair,
                     Err(e) if transient(&e) => return Ok(()),
                     Err(e) => return Err(e),
                 };
+                // Include requested OverlayFS devices. Unrelated synthetic
+                // devices (pipes, sockets, tmpfs) are not detached disks.
+                if device.starts_with("0:") && !devices.contains(device.as_str()) {
+                    return Ok(());
+                }
                 if peer {
                     // Mount IDs need not be visible from the host. Avoid
                     // misclassifying unrelated private files as detached.
@@ -263,7 +273,7 @@ mod tests {
 
     #[test]
     fn running_process_reference_is_inspectable() {
-        // A tmpfs or overlay root has a synthetic major and is filtered.
+        // Synthetic devices also have an inspectable mount ID.
         let result = identity(Path::new("/proc/self/cwd"));
         assert!(result.is_ok(), "{result:?}");
         assert!(transient(
