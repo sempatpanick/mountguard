@@ -11,7 +11,7 @@ cp "$MG_TEST_SHIM" containerd-shim-runc-v2
 chmod 700 containerd-shim-runc-v2
 ./containerd-shim-runc-v2 -namespace moby -id "$id" &
 shim=$!
-sleep 120 &
+sleep 240 &
 peer=$!
 for _ in $(seq 1 50); do test ! -s init.pid || break; sleep 0.1; done
 init=$(cat init.pid)
@@ -23,6 +23,7 @@ mount --bind runtime "/proc/$shim/cgroup"
 mount --bind other "/proc/$peer/cgroup"
 echo active >status
 echo 42 >activation
+echo 40 >invocation
 echo "$id running $init" >identity
 echo "$dir/data" | tr / - | cut -c2- >unit
 # Remove any existing symlinks in the private overlay before writing mocks.
@@ -31,7 +32,9 @@ cat >/usr/bin/docker <<'DOCKER'
 #!/bin/sh
 case "$*" in
     *LiveRestoreEnabled*) echo false ;;
-    *' inspect '*) cat identity ;;
+    *' inspect '*)
+        cat identity
+        if test "$#" -gt 10 && test -f extra.rows; then cat extra.rows; fi ;;
     *) exit 3 ;;
 esac
 DOCKER
@@ -48,10 +51,20 @@ case "$*" in
         echo 'ConsistsOf=docker.service containerd.service docker.socket' ;;
     *' show '*)
         echo "Id=$unit"
-        echo "ActiveState=$(cat status)"
+        if test -f crashed && { test "$unit" = docker.service || test "$unit" = containerd.service; }; then
+            echo ActiveState=failed
+            echo SubState=failed
+            echo Result=exit-code
+            echo ExecMainCode=1
+            if test "$unit" = docker.service; then echo ExecMainStatus=1; else echo ExecMainStatus=2; fi
+            echo "ExecMainExitTimestampMonotonic=$(cat invocation)"
+        else
+            echo "ActiveState=$(cat status)"
+            echo SubState=dead
+        fi
+        echo "ExecMainStartTimestampMonotonic=$(cat invocation)"
         echo "ActiveEnterTimestampMonotonic=$(cat activation)"
         echo LoadState=loaded
-        echo SubState=dead
         echo Job=
         echo MainPID=0
         echo ControlPID=0
@@ -64,11 +77,13 @@ case "$*" in
         test ! -d "/proc/$(cat init.pid)"
         cmp proof data/.mountguard-probe
         if test -f interrupt-start; then
-            # Lose the replacement mount before the target reaches active.
+            # Lose the disk with a new shim and init before target activation.
+            ./containerd-shim-runc-v2 --timestamp >invocation
             mv interrupt-start interrupted
-            umount "$PWD/data"
+            for _ in $(seq 1 200); do test ! -f crashed || break; sleep 0.1; done
             exit 1
         fi
+        if test -f crashed; then rm crashed; fi
         echo started >>actions
         echo active >status ;;
     *) exit 4 ;;
@@ -98,9 +113,48 @@ verify=true
 resume_after_loss=true
 CONFIG
 overlay_flag=
+# All processes below live inside the fixture's PID namespace. The extra
+# containers have an init when healthy and only a shim after startup fails.
+extra_cohort() {
+    : >extra.rows
+    : >extra.pids
+    for num in $(seq 3 50); do
+        extra_id=$(printf '%064d' "$num")
+        sub="$dir/mock$num"
+        mkdir -p "$sub"
+        rm -f "$sub/init.pid"
+        if test "$1" = healthy; then
+            (cd "$sub" && exec "$dir/containerd-shim-runc-v2" -namespace moby -id "$extra_id") &
+        else
+            ./containerd-shim-runc-v2 -namespace moby -id "$extra_id" --shim-only &
+        fi
+        child=$!
+        mount --bind runtime "/proc/$child/cgroup"
+        if test "$1" = healthy; then
+            for _ in $(seq 1 100); do test ! -s "$sub/init.pid" || break; sleep 0.02; done
+            child_init=$(cat "$sub/init.pid")
+            printf '0::/system.slice/docker-%s.scope\n' "$extra_id" >"$sub/scope"
+            mount --bind "$sub/scope" "/proc/$child_init/cgroup"
+            echo "$extra_id running $child_init" >>extra.rows
+        fi
+        echo "$child" >>extra.pids
+    done
+}
+exit_healthy_extras() {
+    while read -r _ _ pid; do
+        test "$pid" -gt 1
+        kill -9 "$pid"
+    done <extra.rows
+    while read -r pid; do wait "$pid"; done <extra.pids
+}
 if test -n "${spare:-}"; then
     sed -i '/^enabled=true/a cleanup_overlays=true' policy
+    sed -i '/^enabled=true/a persist_drain=true' policy
+    sed -i '/^manage=true/a allow_loss_failures=["docker.service","containerd.service"]' policy
     overlay_flag=--cleanup-overlays
+    extra_cohort healthy
+    extras=$(awk '{printf ",\"%s\"", $1}' extra.rows)
+    sed -i "/^drain_containers=/s/\\]$/$extras]/" policy
     touch interrupt-start
     layers="$dir/data/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots"
     rootfs="$dir/data/docker/rootfs/overlayfs/$id"
@@ -118,7 +172,7 @@ drain --record
 if drain --apply; then exit 1; fi
 kill -0 "$init"
 wait_log() {
-    for _ in $(seq 1 250); do
+    for _ in $(seq 1 500); do
         if grep -q "$1" journal; then return; fi
         kill -0 "$watcher" || break
         sleep 0.1
@@ -126,16 +180,53 @@ wait_log() {
     cat journal reports
     return 1
 }
-"$mg" -c policy watch --recover --manage-services --auto-drain force $overlay_flag \
-    --interval 1 --state-dir "$dir/state" --json >reports 2>journal &
-watcher=$!
+start_watcher() {
+    "$mg" -c policy watch --recover --manage-services --auto-drain force $overlay_flag \
+        --interval 1 --state-dir "$dir/state" --json >>reports 2>>journal &
+    watcher=$!
+}
+stop_watcher() {
+    kill "$watcher"
+    wait "$watcher" || test "$?" = 143
+    watcher=
+}
+start_watcher
 wait_log 'automatic drain armed'
 if drain --record; then exit 1; fi
+if test -n "${spare:-}"; then
+    test -s state/automatic-drain.json
+    stop_watcher
+    exit_healthy_extras
+fi
 # With the runtime down, a changed activation must still prevent action.
 mount --bind empty /sys/dev/block
-echo 43 >activation
 echo inactive >status
+if test -n "${spare:-}"; then
+    # A different boot or a reused PID cannot authorize a signal. Isolate
+    # these probes from the genuine state used for the remaining scenario.
+    for bad in boot pid; do
+        mkdir -m700 "$bad"
+        case "$bad" in
+            boot) sed 's/"boot":"[^"]*"/"boot":"other"/g' state/automatic-drain.json ;;
+            pid) sed 's/"start":[0-9]*/"start":0/' state/automatic-drain.json ;;
+        esac >"$bad/automatic-drain.json"
+        chmod 600 "$bad/automatic-drain.json"
+        rc=0
+        "$mg" -c policy watch --recover --manage-services --auto-drain force --cleanup-overlays \
+            --state-dir "$dir/$bad" --count 1 >"$bad/report" 2>"$bad/log" || rc=$?
+        test "$rc" = 1 || { cat "$bad/log"; exit 1; }
+        if grep -Eq 'sent SIG|restored same-boot' "$bad/log"; then exit 1; fi
+        kill -0 "$init"
+    done
+    grep -q 'saved process changed or PID reused' pid/log
+fi
+echo 43 >activation
 if drain; then exit 1; fi
+if test -n "${spare:-}"; then
+    start_watcher
+    wait_log 'group activation changed since recording'
+    kill -0 "$init"
+fi
 echo 42 >activation
 drain | grep -q 'would drain container init first'
 kill -0 "$init"
@@ -143,6 +234,10 @@ wait_log 'unlisted Docker tasks remain'
 kill -0 "$peer"
 umount "/proc/$peer/cgroup"
 wait_log 'automatic drain sent SIGTERM'
+if test -n "${spare:-}"; then
+    stop_watcher
+    start_watcher
+fi
 sleep 2
 kill -0 "$init"
 test ! -f actions
@@ -175,22 +270,81 @@ if test -n "${spare:-}"; then
     grep -q 'would release' planned
     mountpoint -q "$rootfs"
     wait_log 'released stale Docker overlays and parent'
+    for _ in $(seq 1 200); do test ! -f interrupted || break; sleep 0.1; done
+    test -f interrupted
+    mkdir lost-again
+    rm init.pid
+    ./containerd-shim-runc-v2 -namespace moby -id "$id" &
+    shim=$!
+    for _ in $(seq 1 50); do test ! -s init.pid || break; sleep 0.1; done
+    init=$(cat init.pid)
+    mount --bind scope "/proc/$init/cgroup"
+    mount --bind runtime "/proc/$shim/cgroup"
+    extra_cohort interrupted
+    mount --bind lost-again /sys/dev/block
+    touch crashed
     wait_log 'storage lost during start, awaiting verified stop'
+    wait_log "PID $init: automatic drain sent SIGKILL"
+    wait "$shim"
+    test ! -d "/proc/$init"
+    while read -r pid; do wait "$pid" || test "$?" = 143; done <extra.pids
+    test "$(grep -c 'sent SIGTERM' journal)" = 50
+    test "$(grep -c 'sent SIGKILL' journal)" = 2
+    umount data
+    umount /sys/dev/block
 else
     umount data
     umount /sys/dev/block
 fi
 wait_log 'target: started'
-kill "$watcher"
-wait "$watcher" || test "$?" = 143
-watcher=
 test "$(cat actions)" = started
 if test -n "${spare:-}"; then
     test -f interrupted
     test "$(grep -c 'observed systemd stop' journal)" = 2
     test ! -e "$rootfs"
     "$mg" -c policy check
-    echo 'Guarded Docker overlay cleanup, interrupted startup and reconnect passed'
+    echo 'Guarded cleanup of 49 Docker IDs after interrupted startup passed'
+    # Capture a fresh generation. A third loss must latch across restarts.
+    rm init.pid
+    ./containerd-shim-runc-v2 -namespace moby -id "$id" &
+    shim=$!
+    for _ in $(seq 1 50); do test ! -s init.pid || break; sleep 0.1; done
+    init=$(cat init.pid)
+    mount --bind scope "/proc/$init/cgroup"
+    mount --bind runtime "/proc/$shim/cgroup"
+    extra_cohort healthy
+    echo "$id running $init" >identity
+    for _ in $(seq 1 250); do
+        test "$(grep -c 'automatic drain armed' journal)" -lt 2 || break
+        sleep 0.1
+    done
+    test "$(grep -c 'automatic drain armed' journal)" = 2 || { tail -20 journal; exit 1; }
+    stop_watcher
+    exit_healthy_extras
+    kill -9 "$init"
+    wait "$shim"
+    echo inactive >status
+    umount data
+    mount --bind lost-again /sys/dev/block
+    mkdir "lost-again/$old"
+    ln -sf "$loop" "/dev/disk/by-uuid/$uuid"
+    start_watcher
+    wait_log 'disconnect circuit breaker open'
+    sleep 2
+    stop_watcher
+    start_watcher
+    sleep 3
+    kill -0 "$watcher"
+    test "$(grep -c 'disconnect circuit breaker open' journal)" = 2
+    test "$(cat actions)" = started
+    if mountpoint -q data; then exit 1; fi
+    echo 'Automatic rearming and persistent disconnect circuit breaker passed'
+fi
+stop_watcher
+if test -n "${spare:-}"; then
+    # The breaker deliberately leaves data unmounted. Restore the test
+    # volume after the watcher exits for io-loop's final marker comparison.
+    mount -o noatime,nodev,nosuid "$loop" data
 fi
 kill -0 "$peer"
 kill "$peer"

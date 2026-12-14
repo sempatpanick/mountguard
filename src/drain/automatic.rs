@@ -1,4 +1,4 @@
-//! In-memory authority only. A restart during loss cannot recreate process handles.
+//! Automatic drain requires live pidfds, including after a same-boot restore.
 use super::*;
 use crate::{
     config::DrainMode,
@@ -11,6 +11,7 @@ pub struct Automatic {
     mode: DrainMode,
     batch: Option<Batch>,
     status: Option<&'static str>,
+    journal: Option<journal::Journal>,
 }
 
 struct Batch {
@@ -56,7 +57,7 @@ impl Batch {
         let witnesses = record_batch(config, mount, group, &mount.recovery.drain_containers)?;
         let mut handles = HashMap::new();
         for w in &witnesses {
-            for p in [&w.init, &w.shim] {
+            for p in w.init.iter().chain([&w.shim]) {
                 let fd = pin(p.pid)?;
                 if process(p.pid)?.0 != *p || handles.insert(p.pid, fd).is_some() {
                     return Err("changed or duplicate drain process".into());
@@ -73,6 +74,43 @@ impl Batch {
     fn matches(&self, device: Option<&str>, stamp: Option<u64>) -> bool {
         self.witnesses.first().is_some_and(|w| {
             Some(w.device.as_str()) == device && w.activations.last().copied() == stamp
+        })
+    }
+
+    fn restore(record: &journal::Record) -> Result<Self, String> {
+        let mut handles = HashMap::new();
+        for w in &record.cohort {
+            for p in w.init.iter().chain([&w.shim]) {
+                if !Path::new(&format!("/proc/{}", p.pid))
+                    .try_exists()
+                    .map_err(|e| e.to_string())?
+                {
+                    continue;
+                }
+                let fd = pin(p.pid)?;
+                if process(p.pid)?.0 != *p || handles.insert(p.pid, fd).is_some() {
+                    return Err("saved process changed or PID reused".into());
+                }
+            }
+        }
+        // Restarting can only extend the grace period, never shorten it.
+        let sent = record
+            .signals
+            .iter()
+            .map(|(&pid, &signal)| {
+                (
+                    pid,
+                    Sent {
+                        signal,
+                        at: Instant::now(),
+                    },
+                )
+            })
+            .collect();
+        Ok(Self {
+            witnesses: record.cohort.clone(),
+            handles,
+            sent,
         })
     }
 
@@ -94,11 +132,14 @@ impl Batch {
         &mut self,
         config: &Config,
         mount: &Mount,
-        group: &Service,
+        journal: &mut Option<journal::Journal>,
         mode: DrainMode,
         deadline: u64,
         events: &Monitor<'_>,
     ) -> Result<bool, String> {
+        let group = config
+            .drain_group(&mount.name)
+            .ok_or("missing Docker group")?;
         let mut tasks = orphans::tasks().map_err(|e| e.to_string())?;
         let mut pending = Vec::new();
         for saved in &self.witnesses {
@@ -128,11 +169,15 @@ impl Batch {
                 group,
                 saved,
             };
-            incident.guard()?;
+            let expected = journal
+                .as_ref()
+                .and_then(|j| j.saved.as_ref())
+                .map(|r| r.mount_id);
+            incident.guard(expected)?;
             let mut fresh = orphans::tasks().map_err(|e| e.to_string())?;
             if fresh
                 .keys()
-                .any(|id| !mount.recovery.drain_containers.contains(id))
+                .any(|id| !self.witnesses.iter().any(|w| &w.id == id))
             {
                 return Err("unlisted Docker tasks remain".into());
             }
@@ -140,7 +185,26 @@ impl Batch {
             if target.map(|p| p.pid) != Some(pid) || recovery::now_secs() >= deadline {
                 return Err("drain target changed or incident expired".into());
             }
-            send(&self.handles[&pid], signal)?;
+            let handle = self
+                .handles
+                .get(&pid)
+                .ok_or("no live handle for saved process")?;
+            if let Some(journal) = journal {
+                journal.reserve(pid, signal)?;
+                // Check again after synchronizing the intent on independent
+                // storage. A failed check leaves an uncertain delivery paused.
+                incident.guard(expected)?;
+                if incident.next()?.map(|p| p.pid) != Some(pid) {
+                    return Err("process changed during signal reservation".into());
+                }
+            }
+            if recovery::now_secs() >= deadline {
+                return Err("drain deadline reached".into());
+            }
+            send(handle, signal)?;
+            if let Some(journal) = journal {
+                journal.confirm()?;
+            }
             self.sent.insert(
                 pid,
                 Sent {
@@ -176,6 +240,7 @@ impl Automatic {
             name: mount.name.clone(),
             mode,
             batch: None,
+            journal: None,
             status: None,
         })
     }
@@ -183,6 +248,126 @@ impl Automatic {
     pub fn clear(&mut self) {
         self.batch = None;
         self.status = None;
+    }
+
+    pub fn check_delivery(&self) -> Result<(), String> {
+        if let Some(record) = self.journal.as_ref().and_then(|j| j.saved.as_ref()) {
+            record.settled()?;
+        }
+        Ok(())
+    }
+
+    pub fn rearming(&self) -> bool {
+        self.batch.is_none()
+            && self
+                .journal
+                .as_ref()
+                .and_then(|j| j.saved.as_ref())
+                .is_some_and(|r| r.starting())
+    }
+
+    pub fn enable_checkpoint(&mut self, config: &Config, store: &Store) -> Result<(), String> {
+        let mount = config
+            .mounts
+            .iter()
+            .find(|m| m.name == self.name)
+            .ok_or("unknown auto drain volume")?;
+        if mount.recovery.persist_drain {
+            self.journal = Some(journal::Journal::open(store.clone(), mount)?);
+        }
+        Ok(())
+    }
+
+    pub fn starting(
+        &mut self,
+        service: &Service,
+        stamp: u64,
+        reports: &[Report<'_>],
+    ) -> Result<(), String> {
+        if let Some(journal) = &mut self.journal
+            && service.mounts.contains(&self.name)
+        {
+            let report = reports
+                .iter()
+                .find(|r| r.name == self.name)
+                .ok_or("missing restart volume")?;
+            journal.starting(stamp, report)?;
+            self.clear();
+        }
+        Ok(())
+    }
+
+    pub fn restore(
+        &mut self,
+        config: &Config,
+        reports: &[Report<'_>],
+        services: &mut protection::Controller,
+        events: &Monitor<'_>,
+    ) -> Result<Option<crate::stale::Witness>, String> {
+        let Some(journal) = &mut self.journal else {
+            return Ok(None);
+        };
+        let Some(record) = journal.saved.as_ref() else {
+            return Ok(None);
+        };
+        let group = config
+            .drain_group(&self.name)
+            .ok_or("missing drain group")?;
+        let report = reports
+            .iter()
+            .find(|r| r.name == self.name)
+            .ok_or("missing report")?;
+        if !matches!(report.state, State::DeviceMissing | State::Missing) || self.batch.is_some() {
+            return Ok(None);
+        }
+        if report.state == State::DeviceMissing
+            && (report.mount_id != Some(record.mount_id)
+                || report.device.as_ref() != Some(&record.device))
+        {
+            return Err("stale mount differs from saved identity".into());
+        }
+        let mut record = record.clone();
+        let blocks = Path::new("/sys/dev/block");
+        if !blocks.is_dir()
+            || blocks
+                .join(&record.device)
+                .try_exists()
+                .map_err(|e| e.to_string())?
+        {
+            return Err("recorded device still present or reused".into());
+        }
+        handoff::binding(config, group)?;
+        protection::membership(group)?;
+        let stamps = units(group, false, true, record.stamp)?;
+        if stamps.last() != Some(&record.stamp)
+            || services
+                .witnessed(group, &self.name)
+                .is_some_and(|s| s != record.stamp)
+        {
+            return Err("group activation changed since recording".into());
+        }
+        if record.starting() {
+            record.interrupted(&stamps)?;
+            if units(group, false, true, record.stamp)? != stamps {
+                return Err("activation changed during restoration".into());
+            }
+            journal.commit(Some(record.clone()))?;
+        }
+        if record.cohort.iter().any(|w| w.activations != stamps) {
+            return Err("runtime activation changed since recording".into());
+        }
+        let batch = Batch::restore(&record)?;
+        if !services.stop_recorded(group)
+            && !services.evidence.interrupted(group, record.stamp, reports)
+        {
+            return Err("cannot verify interrupted handoff".into());
+        }
+        self.batch = Some(batch);
+        self.status("restored same-boot drain evidence", events);
+        Ok(Some(crate::stale::Witness {
+            id: record.mount_id,
+            device: record.device,
+        }))
     }
 
     fn status(&mut self, action: &'static str, events: &Monitor<'_>) {
@@ -201,7 +386,7 @@ impl Automatic {
         reports: &[Report<'_>],
         services: &protection::Controller,
         events: &Monitor<'_>,
-    ) {
+    ) -> Result<(), String> {
         let Some((mount, r)) = config
             .mounts
             .iter()
@@ -209,7 +394,7 @@ impl Automatic {
             .find(|(m, _)| m.name == self.name)
         else {
             self.clear();
-            return;
+            return Ok(());
         };
         let group = config
             .drain_group(&self.name)
@@ -220,14 +405,14 @@ impl Automatic {
                 && other.state != State::Matched
         }) {
             self.clear();
-            return;
+            return Ok(());
         }
         match r.state {
-            State::Missing | State::DeviceMissing => return,
+            State::Missing | State::DeviceMissing => return Ok(()),
             State::Matched => (),
             _ => {
                 self.clear();
-                return;
+                return Ok(());
             }
         }
         let stamp = services.witnessed(group, &self.name);
@@ -235,15 +420,30 @@ impl Automatic {
             batch.matches(r.device.as_deref(), stamp) && batch.sent.is_empty() && batch.alive()
         };
         if self.batch.as_ref().is_some_and(current) {
-            return;
+            return Ok(());
         }
         self.batch = None;
+        if let Some(journal) = &mut self.journal
+            && journal
+                .saved
+                .as_ref()
+                .is_some_and(|record| !record.starting())
+            && !services.stop_recorded(group)
+        {
+            journal.commit(None)?;
+        }
         if stamp.is_some() {
             match Batch::capture(config, mount, group) {
                 Ok(batch) if current(&batch) => {
+                    if let Some(journal) = &mut self.journal {
+                        journal.arm(
+                            r.mount_id.ok_or("missing healthy mount ID")?,
+                            &batch.witnesses,
+                        )?;
+                    }
                     self.batch = Some(batch);
                     self.status("automatic drain armed", events);
-                    return;
+                    return Ok(());
                 }
                 Err(e) if self.status != Some("automatic drain disarmed") => {
                     eprintln!("mountguard: drain capture failed ({e})")
@@ -252,6 +452,7 @@ impl Automatic {
             }
         }
         self.status("automatic drain disarmed", events);
+        Ok(())
     }
 
     pub fn waiting(
@@ -267,16 +468,25 @@ impl Automatic {
             return false;
         }
         let Some(batch) = &mut self.batch else {
-            return false;
+            return self.journal.as_ref().is_some_and(|j| j.saved.is_some());
         };
         let group = config
             .drain_group(&self.name)
             .expect("validated drain group");
-        if !batch.matches(device, services.witnessed(group, &self.name)) {
+        if !batch.witnesses.is_empty()
+            && !batch.matches(device, services.witnessed(group, &self.name))
+        {
             self.clear();
-            return false;
+            return self.journal.is_some();
         }
-        let action = match batch.step(config, mount, group, self.mode, deadline, events) {
+        let action = match batch.step(
+            config,
+            mount,
+            &mut self.journal,
+            self.mode,
+            deadline,
+            events,
+        ) {
             Ok(false) if services.stop_recorded(group) => return false,
             Ok(false) => "waiting for verified systemd handoff",
             Ok(true) => "waiting for automatic drain to finish",

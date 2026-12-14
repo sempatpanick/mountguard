@@ -36,13 +36,15 @@ pub fn poll<'a>(
         }
         // Retry deadlines must also run on identical samples. A mount
         // command's exit status alone can never qualify as recovery.
-        let next = maintain(&current, Phase::Inspect)?;
+        let mut next = maintain(&current, Phase::Inspect)?;
         if next.verify {
             let verified = inspect();
             if verified != current {
                 emit(&verified)?;
             }
-            maintain(&verified, Phase::Verify)?;
+            if let Some(delay) = maintain(&verified, Phase::Verify)?.retry_after {
+                next.retry_after = Some(next.retry_after.map_or(delay, |d| d.min(delay)));
+            }
             current = verified;
         }
         if let Some(n) = &mut remaining {
@@ -74,6 +76,31 @@ mod tests {
             detail: String::new(),
             services: Vec::new(),
         }])
+    }
+
+    #[test]
+    fn rearm_deadline_after_verification_shortens_the_wait() {
+        let mut waits = Vec::new();
+        let result = poll(
+            NonZeroU32::new(2),
+            || sample(State::Matched),
+            |d| waits.push(d),
+            |_| Ok(()),
+            |_, phase| {
+                Ok(match phase {
+                    Phase::Inspect => Schedule {
+                        verify: true,
+                        retry_after: Some(Duration::from_secs(60)),
+                    },
+                    Phase::Verify => Schedule {
+                        verify: false,
+                        retry_after: Some(Duration::from_secs(2)),
+                    },
+                })
+            },
+        );
+        assert_eq!(result, Ok(0));
+        assert_eq!(waits, [Some(Duration::from_secs(2))]);
     }
 
     #[test]

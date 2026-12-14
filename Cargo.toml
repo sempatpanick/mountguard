@@ -1,6 +1,6 @@
 [package]
 name = "mountguard"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 description = "Monitor Linux mounts and dependencies with opt-in storage recovery"
 license = "MIT"

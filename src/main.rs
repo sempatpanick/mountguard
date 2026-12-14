@@ -1,5 +1,7 @@
 #[cfg(target_os = "linux")]
 mod audit;
+#[cfg(target_os = "linux")]
+mod breaker;
 mod config;
 #[cfg(any(target_os = "linux", test))]
 mod diagnostics;
@@ -357,6 +359,12 @@ fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
             return Err("--recover requires at least one enabled mount recovery policy".into());
         }
         if (*recover || *manage_services)
+            && auto_drain.is_none()
+            && config.mounts.iter().any(|m| m.recovery.persist_drain)
+        {
+            return Err("persist_drain requires matching --auto-drain and --state-dir".into());
+        }
+        if (*recover || *manage_services)
             && *cleanup_overlays != config.mounts.iter().any(|m| m.recovery.cleanup_overlays)
         {
             return Err("watch --cleanup-overlays must match the cleanup_overlays policy".into());
@@ -448,7 +456,10 @@ fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
                 }
                 if *manage_services || *dry_run {
                     match sample {
-                        Ok(reports) => controller.update(config, reports, *dry_run, &events)?,
+                        Ok(reports) => {
+                            recovery.before_services(config, reports, &mut controller, &events)?;
+                            controller.update(config, reports, *dry_run, &events, &mut recovery)?;
+                        }
                         Err(_) => controller.evidence.clear(),
                     }
                 }

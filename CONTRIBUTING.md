@@ -33,12 +33,15 @@ for fs in ext4 xfs; do
 done
 rustc --edition 2024 tests/fixtures/shim.rs -o target/test-shim
 sudo sh tests/drain-loop.sh "$mg" target/test-shim
+sudo bash tests/systemd-degraded.sh "$mg" --disposable-vm
 sudo bash tests/systemd-trial.sh "$mg" --disposable-vm --docker
 ```
 
 The stall test suspends a temporary device-mapper target, checks the timeout and outstanding worker count, then resumes I/O. The cycle test unmounts an image and withdraws its UUID link inside a private namespace. It restarts the watcher during one outage, verifies the payload and marker after each remount and checks memory, children, descriptors and duplicate actions. CI runs six cycles per filesystem. Manual CI runs accept 4–500 cycles. For longer local runs increase `MOUNTGUARD_TEST_CYCLES`.
 
-The interrupted runtime test uses a private PID namespace, real pidfds and fixture responses for Docker, systemd and cgroups. It checks refusal on changed identity or unlisted tasks, preview, escalation, survival of an unrelated process and a single restart after verified storage returns. The separate systemd trial requires a running Docker engine and jq. It stops and restarts a real container around the remount and compares file hashes from inside the container.
+The interrupted runtime test uses a private PID namespace, real pidfds and fixture responses for Docker, systemd and cgroups. It rejects changed identities and unlisted tasks, restarts the watcher during the grace period and verifies that an unrelated process survives. The persistent case enrolls 49 IDs, interrupts a managed start with one surviving init and 48 shim-only processes, verifies rearming, then checks that a third loss blocks remount across restarts.
+
+The degraded systemd test starts the packaged controller with the persistent drop-in, a missing disk and no saved identities. It checks automatic restart without granting cleanup authority. The separate systemd trial requires a running Docker engine and jq. It stops and restarts a real container around the remount and compares file hashes from inside the container.
 
 ### USB hardware acceptance
 

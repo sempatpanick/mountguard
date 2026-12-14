@@ -93,6 +93,8 @@ pub struct Recovery {
     pub drain_containers: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_drain: Option<DrainMode>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub persist_drain: bool,
     pub escalate_after_secs: Option<u64>,
     pub max_attempts: u32,
     pub initial_delay_secs: u64,
@@ -110,6 +112,7 @@ impl Default for Recovery {
             check_orphans: false,
             drain_containers: Vec::new(),
             auto_drain: None,
+            persist_drain: false,
             escalate_after_secs: None,
             max_attempts: 3,
             initial_delay_secs: 5,
@@ -399,6 +402,12 @@ impl Config {
         let mut automatic = false;
         for mount in &config.mounts {
             let policy = &mount.recovery;
+            if policy.persist_drain && (!policy.cleanup_overlays || policy.auto_drain.is_none()) {
+                return Err(format!(
+                    "{}: persist_drain requires cleanup_overlays and auto_drain",
+                    mount.name
+                ));
+            }
             if policy.cleanup_overlays
                 && (policy.drain_containers.is_empty()
                     || policy.escalate_after_secs.is_none_or(|secs| secs < 60)
@@ -540,7 +549,23 @@ mod tests {
                 .recovery
                 .cleanup_overlays
         );
+        let persistent = overlay.replace(
+            "cleanup_overlays = true",
+            "cleanup_overlays = true\npersist_drain = true\nauto_drain = 'term'",
+        );
+        assert!(
+            Config::parse(&persistent).unwrap().mounts[0]
+                .recovery
+                .persist_drain
+        );
+        assert!(
+            !serde_json::to_string(&parsed)
+                .unwrap()
+                .contains("persist_drain")
+        );
         for bad in [
+            persistent.replace("auto_drain = 'term'", ""),
+            persistent.replace("cleanup_overlays = true", ""),
             overlay.replace("io_timeout_secs = 2", ""),
             overlay.replace("cleanup_overlays = true", ""),
             overlay.replace("['docker.service']", "['other.service']"),

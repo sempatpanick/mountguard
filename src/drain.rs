@@ -1,5 +1,6 @@
 //! Docker identity checks shared by manual and opt-in automatic cleanup.
 pub mod automatic;
+mod journal;
 use crate::{
     config::{Backend, Config, DOCKER_UNITS, Mount, Service},
     diagnostics::State,
@@ -40,7 +41,8 @@ pub struct Options {
     force: bool,
 }
 
-#[derive(Serialize, Deserialize, Debug, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
 struct Process {
     pid: i32,
     start: u64,
@@ -48,13 +50,14 @@ struct Process {
     cgroup: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Witness {
     boot: String,
     id: String,
     device: String,
     activations: Vec<u64>,
-    init: Process,
+    init: Option<Process>,
     shim: Process,
     executable: (u64, u64),
 }
@@ -207,14 +210,38 @@ fn activation(unit: &str, output: &str, running: bool) -> Result<u64, String> {
     Ok(stamp)
 }
 
-fn units(group: &Service, running: bool) -> Result<Vec<u64>, String> {
-    const FIELDS: &str = "--property=Id,LoadState,ActiveState,SubState,MainPID,ControlPID,Job,ActiveEnterTimestampMonotonic";
+fn units(group: &Service, running: bool, persistent: bool, stamp: u64) -> Result<Vec<u64>, String> {
+    const FIELDS: &str = "--property=Id,LoadState,ActiveState,SubState,MainPID,ControlPID,Job,ActiveEnterTimestampMonotonic,ExecMainStartTimestampMonotonic,ExecMainExitTimestampMonotonic,Result,ExecMainCode,ExecMainStatus";
     DOCKER_UNITS
         .into_iter()
         .chain([group.name.as_str()])
         .map(|unit| {
             let output = discovery::run(Backend::Systemd, &["show", "--all", FIELDS, "--", unit])?;
-            activation(unit, &output, running)
+            let active = activation(unit, &output, running);
+            if !persistent || !unit.ends_with(".service") {
+                return active;
+            }
+            // Failed daemons may leave shims behind. Full cgroup release is
+            // still mandatory after draining and before a remount or start.
+            let fields: HashMap<_, _> = output.lines().filter_map(|l| l.split_once('=')).collect();
+            if let Err(error) = active
+                && (running
+                    || !group.allow_loss_failures.iter().any(|u| u == unit)
+                    || fields.get("Id") != Some(&unit)
+                    || fields.get("LoadState") != Some(&"loaded")
+                    || fields.get("Job") != Some(&"")
+                    || fields.get("MainPID") != Some(&"0")
+                    || fields.get("ControlPID") != Some(&"0")
+                    || !protection::loss_exit(unit, &fields, stamp))
+            {
+                return Err(error);
+            }
+            // ActiveEnter can still refer to the previous successful start.
+            fields
+                .get("ExecMainStartTimestampMonotonic")
+                .and_then(|v| v.parse().ok())
+                .filter(|v| *v > 0)
+                .ok_or_else(|| format!("missing {unit} invocation timestamp"))
         })
         .collect()
 }
@@ -246,7 +273,7 @@ fn record_batch(
             .ok_or("missing device".into())
     };
     let device = healthy()?;
-    let activations = units(group, true)?;
+    let activations = units(group, true, mount.recovery.persist_drain, 0)?;
     protection::group_state(group, true)?;
     if discovery::run(
         Backend::Docker,
@@ -277,7 +304,10 @@ fn record_batch(
     for (row, id) in rows.lines().zip(ids) {
         witnesses.push(identity(row, id, &device, &activations)?);
     }
-    if inspect()? != rows || units(group, true)? != activations || healthy()? != device {
+    if inspect()? != rows
+        || units(group, true, mount.recovery.persist_drain, 0)? != activations
+        || healthy()? != device
+    {
         return Err("workload changed during recording".into());
     }
     Ok(witnesses)
@@ -300,7 +330,7 @@ fn identity(row: &str, id: &str, device: &str, activations: &[u64]) -> Result<Wi
         id: id.into(),
         device: device.to_owned(),
         activations: activations.to_vec(),
-        init,
+        init: Some(init),
         shim,
         executable,
     })
@@ -314,11 +344,18 @@ struct Incident<'a> {
 }
 
 impl Incident<'_> {
-    fn guard(&self) -> Result<(), String> {
+    fn guard(&self, expected_mount_id: Option<u64>) -> Result<(), String> {
         ownership::check(self.config)?;
+        handoff::binding(self.config, self.group)?;
+        protection::membership(self.group)?;
         let w = self.saved;
         if w.boot != read("/proc/sys/kernel/random/boot_id")?
-            || units(self.group, false)? != w.activations
+            || units(
+                self.group,
+                false,
+                self.mount.recovery.persist_drain,
+                *w.activations.last().ok_or("missing activation")?,
+            )? != w.activations
         {
             return Err("boot or workload activation changed".into());
         }
@@ -336,7 +373,9 @@ impl Incident<'_> {
             .ok_or("unknown mount")?;
         let blocks = Path::new("/sys/dev/block");
         if !(r.state == State::Missing
-            || (r.state == State::DeviceMissing && r.device.as_ref() == Some(&w.device)))
+            || (r.state == State::DeviceMissing
+                && r.device.as_ref() == Some(&w.device)
+                && expected_mount_id.is_none_or(|id| r.mount_id == Some(id))))
             || !blocks.is_dir()
             || blocks
                 .join(&w.device)
@@ -364,7 +403,10 @@ impl Incident<'_> {
                 .try_exists()
                 .map_err(|e| e.to_string())
         };
-        if f.scope_tasks == 0 && present(w.init.pid)? {
+        if f.scope_tasks == 0
+            && let Some(init) = &w.init
+            && present(init.pid)?
+        {
             return Err("recorded init PID still exists outside the expected scope".into());
         }
         if f.scope_tasks == 0 && f.shim_pids.is_empty() && !present(w.shim.pid)? {
@@ -379,12 +421,16 @@ impl Incident<'_> {
         if f.scope_tasks == 0 {
             return Ok(Some(&w.shim));
         }
-        let (init, parent) = process(w.init.pid)?;
-        if init != w.init || parent != w.shim.pid {
+        let recorded = w
+            .init
+            .as_ref()
+            .ok_or("new init in a previously empty scope")?;
+        let (init, parent) = process(recorded.pid)?;
+        if &init != recorded || parent != w.shim.pid {
             return Err("container init identity changed".into());
         }
         verify_init(&init, &w.id, &w.device)?;
-        Ok(Some(&w.init))
+        Ok(Some(recorded))
     }
 }
 
@@ -435,7 +481,7 @@ fn terminate(incident: &Incident<'_>, target: &Process, force: bool) -> Result<(
         if signal == libc::SIGKILL && !force {
             break;
         }
-        incident.guard()?;
+        incident.guard(None)?;
         if incident.next()? != Some(target) {
             return Err("task changed before signal, inspect again".into());
         }
@@ -489,7 +535,7 @@ pub fn run(config: &Config, options: &Options, json: bool) -> Result<u8, String>
         let w: Witness = store
             .load::<Option<Witness>>(&file)?
             .ok_or("no healthy identity recorded")?;
-        if w.id != *id {
+        if w.id != *id || w.init.is_none() {
             return Err("wrong identity record".into());
         }
         let incident = Incident {
@@ -498,10 +544,10 @@ pub fn run(config: &Config, options: &Options, json: bool) -> Result<u8, String>
             group,
             saved: &w,
         };
-        incident.guard()?;
+        incident.guard(None)?;
         if let Some(task) = incident.next()? {
             if !options.apply {
-                if task == &w.init {
+                if Some(task) == w.init.as_ref() {
                     "would drain container init first"
                 } else {
                     "would drain remaining shim"
@@ -515,10 +561,10 @@ pub fn run(config: &Config, options: &Options, json: bool) -> Result<u8, String>
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                if task == &w.init && incident.next()? == Some(&w.shim) {
+                if Some(task) == w.init.as_ref() && incident.next()? == Some(&w.shim) {
                     terminate(&incident, &w.shim, options.force)?;
                 }
-                incident.guard()?;
+                incident.guard(None)?;
                 if incident.next()?.is_some() {
                     return Err("tasks remain, inspect manually".into());
                 }

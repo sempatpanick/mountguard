@@ -104,20 +104,7 @@ fn check_members(target: &Service, running: bool, activation: Option<u64>) -> Re
     if target.members.is_empty() {
         return Ok(());
     }
-    let output = run(
-        Backend::Systemd,
-        &[
-            "show",
-            if target.custom_target {
-                "--property=Wants,Requires,ConsistsOf,FragmentPath"
-            } else {
-                "--property=Wants,Requires,ConsistsOf"
-            },
-            "--",
-            &target.name,
-        ],
-    )?;
-    group_links(target, &output)?;
+    membership(target)?;
     for member in &target.members {
         let exception =
             activation.filter(|stamp| *stamp > 0 && target.allow_failed_stops.contains(member));
@@ -186,9 +173,12 @@ fn companion_ready(unit: &str, members: &[String], output: &str, running: bool) 
 }
 
 fn loss_failure(member: &str, fields: &HashMap<&str, &str>, stamp: u64) -> bool {
+    drained(fields) && loss_exit(member, fields, stamp)
+}
+
+pub(crate) fn loss_exit(member: &str, fields: &HashMap<&str, &str>, stamp: u64) -> bool {
     let get = |key| fields.get(key).copied();
     stamp > 0
-        && drained(fields)
         && get("ActiveState") == Some("failed")
         && get("SubState") == Some("failed")
         && get("ExecMainExitTimestampMonotonic")
@@ -198,7 +188,10 @@ fn loss_failure(member: &str, fields: &HashMap<&str, &str>, stamp: u64) -> bool 
             (Some("signal"), Some("2"), Some("7")) | (Some("core-dump"), Some("3"), Some("7")) => {
                 true
             }
-            (Some("exit-code"), Some("1"), Some("1")) => member == "docker.service",
+            (Some("exit-code"), Some("1"), Some("1")) => {
+                matches!(member, "docker.service" | "containerd.service")
+            }
+            (Some("exit-code"), Some("1"), Some("2")) => member == "containerd.service",
             _ => false,
         }
 }
@@ -230,6 +223,23 @@ fn drained_stop_failure(fields: &HashMap<&str, &str>, stamp: u64) -> bool {
         && drained(fields)
         && timestamp("ActiveEnterTimestampMonotonic").is_some_and(|t| t > 0 && t <= stamp)
         && timestamp("ActiveExitTimestampMonotonic").is_some_and(|t| t >= stamp)
+}
+
+pub(crate) fn membership(target: &Service) -> Result<(), String> {
+    let output = run(
+        Backend::Systemd,
+        &[
+            "show",
+            if target.custom_target {
+                "--property=Wants,Requires,ConsistsOf,FragmentPath"
+            } else {
+                "--property=Wants,Requires,ConsistsOf"
+            },
+            "--",
+            &target.name,
+        ],
+    )?;
+    group_links(target, &output)
 }
 
 fn group_links(target: &Service, output: &str) -> Result<(), String> {
@@ -394,7 +404,7 @@ fn change(
     target: &Service,
     stopped_id: Option<&str>,
     starting: &mut Option<u64>,
-    recheck: impl FnOnce() -> bool,
+    recheck: impl FnOnce() -> Result<bool, String>,
 ) -> Result<Option<String>, String> {
     let current = inspect(target)?;
     let start = stopped_id.is_some();
@@ -415,7 +425,7 @@ fn change(
         group_state(target, current.running)?;
     }
     crate::ownership::check(config)?;
-    if !recheck() {
+    if !recheck()? {
         return Err("mount state changed during service check".into());
     }
     let action = if start { "start" } else { "stop" };
@@ -528,6 +538,7 @@ impl Controller {
         reports: &[Report<'_>],
         dry_run: bool,
         events: &Monitor<'_>,
+        recovery: &mut crate::recovery::Controller,
     ) -> Result<(), String> {
         for service in &config.services {
             let state = health(service, reports);
@@ -582,6 +593,9 @@ impl Controller {
             if service.resume_after_loss && state != Health::Verified {
                 continue;
             }
+            if state == Health::Verified && service.mounts.iter().any(|m| recovery.blocked(m)) {
+                continue;
+            }
 
             if state == Health::Verified
                 && self.stopped.contains_key(&service.label())
@@ -600,7 +614,20 @@ impl Controller {
                     } else {
                         Health::Failed
                     };
-                    crate::snapshot(config).is_ok_and(|fresh| health(service, &fresh) == required)
+                    let fresh = crate::snapshot(config)?;
+                    if health(service, &fresh) != required {
+                        return Ok(false);
+                    }
+                    if service.resume_after_loss
+                        && let Some(stamp) = id
+                    {
+                        recovery.starting(
+                            service,
+                            stamp.parse().map_err(|_| "invalid activation")?,
+                            &fresh,
+                        )?;
+                    }
+                    Ok(true)
                 })
             });
             // Never retry an ordinary start failure. If the disk vanished
@@ -685,6 +712,10 @@ mod tests {
             ("ExecMainStatus", "1"),
         ]);
         assert!(loss_failure("docker.service", &fields, 42));
+        fields.insert("ExecMainStatus", "2");
+        assert!(loss_failure("containerd.service", &fields, 42));
+        assert!(!loss_failure("docker.service", &fields, 42));
+        fields.insert("ExecMainStatus", "1");
         assert!(!loss_failure("worker.service", &fields, 42));
         assert!(!loss_failure("docker.service", &fields, 0));
     }

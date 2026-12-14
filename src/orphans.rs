@@ -10,6 +10,8 @@ use std::{
 pub struct Finding {
     id: String,
     pub(crate) scope_tasks: usize,
+    #[serde(skip)]
+    pub(crate) scope_pids: Vec<i32>,
     pub(crate) shim_pids: Vec<u32>,
     reason: &'static str,
 }
@@ -82,7 +84,9 @@ pub(crate) fn tasks() -> io::Result<BTreeMap<String, Finding>> {
             other => other?,
         };
         if let Some(key) = scope(&cgroup) {
-            result.entry(key.into()).or_default().scope_tasks += 1
+            let finding = result.entry(key.into()).or_default();
+            finding.scope_tasks += 1;
+            finding.scope_pids.push(pid as i32);
         }
         if let Some(key) = shim(&cmd) {
             result.entry(key.into()).or_default().shim_pids.push(pid)

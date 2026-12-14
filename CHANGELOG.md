@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.0 — 2026-12-14
+
+- Add an optional [persistent Docker recovery policy](docs/docker-drain.md#restart-during-a-storage-outage) and systemd drop-in. The controller can start with missing storage and revalidate same-boot identities before resuming cleanup.
+- Track controller-requested starts, verify new shims and private init processes after an interrupted start, and rearm on the next healthy container inventory.
+- Pause remounts and managed starts after three distinct losses within ten minutes on an automatic drain volume. The pause survives watcher restarts.
+- Exercise a 49-ID interruption, PID reuse, a changed boot, restart during signal escalation, rearming and repeated loss on disposable storage.
+
 ## 1.1.0 — 2026-12-14
 
 - Add opt-in cleanup for allowlisted Docker rootfs overlays left on a disconnected volume. Verify the returning disk and systemd handoff before ordinary unmounts, then verify release across namespaces before recovery.

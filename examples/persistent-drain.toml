@@ -1,0 +1,30 @@
+# Supported layout and upgrade instructions in docs/docker-drain.md.
+# Replace the placeholder UUID, target and every Docker ID before deployment.
+[[mounts]]
+name = "data"
+path = "/srv"
+uuid = "12345678-abcd-4321-9876-abcdef123456"
+filesystem = "ext4"
+io_timeout_secs = 3
+
+[mounts.recovery]
+enabled = true
+wait_for_release = true
+check_orphans = true
+check_namespaces = true
+cleanup_overlays = true
+auto_drain = "term"
+persist_drain = true
+escalate_after_secs = 600
+drain_containers = ["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]
+
+[[services]]
+name = "mountguard-containers.target"
+backend = "systemd"
+members = ["docker.service", "containerd.service", "docker.socket"]
+mounts = ["data"]
+manage = true
+verify = true
+resume_after_loss = true
+# Enable only after reviewing the failure codes and consequences.
+# allow_loss_failures = ["docker.service", "containerd.service"]

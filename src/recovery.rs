@@ -42,6 +42,9 @@ pub struct Controller {
     saved: HashMap<String, Saved>,
     cleanup: bool,
     automatic: Option<crate::drain::automatic::Automatic>,
+    breaker: Option<(String, crate::breaker::Breaker)>,
+    breaker_announced: bool,
+    restore_error: Option<String>,
 }
 
 #[derive(Default)]
@@ -126,7 +129,91 @@ impl Controller {
         config: &Config,
         mode: crate::config::DrainMode,
     ) -> Result<(), String> {
-        self.automatic = Some(crate::drain::automatic::Automatic::new(config, mode)?);
+        let mut auto = crate::drain::automatic::Automatic::new(config, mode)?;
+        let store = self
+            .store
+            .as_ref()
+            .ok_or("automatic drain requires checkpoint storage")?;
+        auto.enable_checkpoint(config, store)?;
+        let mount = config
+            .mounts
+            .iter()
+            .find(|m| m.recovery.auto_drain == Some(mode))
+            .ok_or("unknown auto-drain mount")?;
+        self.breaker = Some((mount.name.clone(), crate::breaker::Breaker::load(store)?));
+        self.automatic = Some(auto);
+        Ok(())
+    }
+
+    pub fn blocked(&self, name: &str) -> bool {
+        self.breaker
+            .as_ref()
+            .is_some_and(|(n, b)| n == name && b.open())
+    }
+
+    pub fn starting(
+        &mut self,
+        group: &crate::config::Service,
+        stamp: u64,
+        reports: &[Report<'_>],
+    ) -> Result<(), String> {
+        if let Some(auto) = &mut self.automatic {
+            auto.starting(group, stamp, reports)?;
+        }
+        Ok(())
+    }
+
+    pub fn before_services(
+        &mut self,
+        config: &Config,
+        reports: &[Report<'_>],
+        services: &mut crate::protection::Controller,
+        events: &Monitor<'_>,
+    ) -> Result<(), String> {
+        let Some((name, breaker)) = &mut self.breaker else {
+            return Ok(());
+        };
+        let (mount, r) = config
+            .mounts
+            .iter()
+            .zip(reports)
+            .find(|(m, _)| m.name == *name)
+            .ok_or("missing auto-drain report")?;
+        let store = self.store.as_ref().ok_or("missing checkpoint storage")?;
+        breaker.observe(store, r.state)?;
+        if breaker.open() && !self.breaker_announced {
+            announce(
+                events,
+                mount,
+                0,
+                "disconnect circuit breaker open, remount and workload starts paused for review",
+                None,
+            );
+            self.breaker_announced = true;
+        }
+        if let Some(auto) = &mut self.automatic {
+            auto.check_delivery()?;
+            match auto.restore(config, reports, services, events) {
+                Ok(Some(prior)) => {
+                    self.restore_error = None;
+                    self.last_devices.insert(name.clone(), prior.device.clone());
+                    if let Some(incident) = self.saved.get_mut(name)
+                        && incident.previous_device.is_none()
+                    {
+                        incident.previous_device = Some(prior.device.clone());
+                        store.save("recovery.json", &self.saved)?;
+                    }
+                    self.witnesses.insert(name.clone(), prior);
+                }
+                Ok(None) => {}
+                Err(reason) => {
+                    if self.restore_error.as_ref() != Some(&reason) {
+                        eprintln!("mountguard: {name}: drain restore deferred ({reason})");
+                        self.restore_error = Some(reason);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -193,7 +280,10 @@ impl Controller {
         };
         self.verified(config, reports, events)?;
         if !dry && let Some(auto) = &mut self.automatic {
-            auto.observe(config, reports, services, events);
+            auto.observe(config, reports, services, events)?;
+            if auto.rearming() {
+                sooner(&mut schedule, Duration::from_secs(2));
+            }
         }
         if matches!(phase, Phase::Verify) {
             return Ok(schedule);
@@ -211,6 +301,7 @@ impl Controller {
                 continue;
             }
             let name = &mount.name;
+            let breaker_open = self.blocked(name);
             if !self.saved.contains_key(name) {
                 self.saved.insert(
                     name.clone(),
@@ -258,6 +349,10 @@ impl Controller {
                 )
             {
                 sooner(&mut schedule, Duration::from_secs(1));
+                continue;
+            }
+            // Allow verified orphans to exit, but never start another mount cycle.
+            if breaker_open {
                 continue;
             }
             if policy.wait_for_release && report.state == State::DeviceMissing {

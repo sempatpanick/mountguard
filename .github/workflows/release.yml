@@ -72,6 +72,9 @@ jobs:
           test -f packaging/systemd/70-mountguard-inspector.conf
           test -f packaging/systemd/80-mountguard-manage.conf
           test -f packaging/systemd/85-mountguard-auto-drain.conf
+          test -f packaging/systemd/86-mountguard-persist-drain.conf
+          ./mountguard config validate -c examples/persistent-drain.toml --json | jq -e '.recoverable == 1 and .managed == 1'
+          ./mountguard watch --help | grep -q -- '--cleanup-overlays'
           ./mountguard watch --help | grep -q -- '--auto-drain'
           test -f docs/recovery.md
           test -f packaging/systemd/mountguard-discover.service
