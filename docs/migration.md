@@ -173,7 +173,7 @@ After verified loss and return, MountGuard includes the named services in the sa
 
 An inactive service may still have child processes. The release checks require no outstanding job, main PID, control PID or reported cgroup for each service member. Review `KillMode=process` and `KillMode=none` on the host. The optional [worker drop-in](../packaging/systemd/90-mountguard-drain.conf) asks systemd to deliver SIGTERM to the service cgroup without a final forced kill. Only test it on a dedicated service after reviewing all its children, timeouts and stop commands. See [systemd.kill](https://www.freedesktop.org/software/systemd/man/latest/systemd.kill.html).
 
-Do not apply this example globally or to a shared runtime. Container scopes may live outside the service cgroup. Test the runtime's graceful stop procedure, shim exit, private mount release and data integrity on a replica. If cleanup hangs or fails, leave control paused and investigate. MountGuard never signals a task to force recovery.
+Do not apply this example globally or to a shared runtime. Container scopes may live outside the service cgroup. Test the runtime's graceful stop procedure, shim exit, private mount release and data integrity on a replica. If cleanup hangs or fails, leave control paused and investigate. The watcher never signals tasks directly. For previously recorded Docker containers see [manual drain](docker-drain.md).
 
 ### Failed cleanup
 

@@ -9,8 +9,8 @@ use std::{
 #[derive(Default, Debug, Serialize)]
 pub struct Finding {
     id: String,
-    scope_tasks: usize,
-    shim_pids: Vec<u32>,
+    pub(crate) scope_tasks: usize,
+    pub(crate) shim_pids: Vec<u32>,
     reason: &'static str,
 }
 
@@ -36,7 +36,7 @@ fn scope(cgroup: &str) -> Option<&str> {
     })
 }
 
-fn shim(args: &[u8]) -> Option<&str> {
+pub(crate) fn shim(args: &[u8]) -> Option<&str> {
     let mut args = args.split(|b| *b == 0);
     let program = std::str::from_utf8(args.next()?).ok()?.rsplit('/').next()?;
     if !program.starts_with("containerd-shim") {
@@ -56,7 +56,7 @@ fn shim(args: &[u8]) -> Option<&str> {
     container.filter(|_| moby)
 }
 
-fn tasks() -> io::Result<BTreeMap<String, Finding>> {
+pub(crate) fn tasks() -> io::Result<BTreeMap<String, Finding>> {
     let mut result = BTreeMap::<String, Finding>::new();
     for entry in fs::read_dir("/proc")? {
         let entry = entry?;

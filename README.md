@@ -50,6 +50,7 @@ Configuration validation works on Windows too. Live diagnostics require Linux wi
 | `audit` | Check migration readiness, active mount topology and stale process references |
 | `trial-generator` | Print a single-boot systemd generator. Use `--check` on Linux to inspect placement without installing it |
 | `orphans` | Report suspected Docker and containerd leftovers on the host |
+| `drain` | Linux only. [Check, record or manually drain](docs/docker-drain.md) one authorized Docker container after device loss |
 | `health` | Check configured applications and their required storage |
 | `watch` | Print the first snapshot and subsequent changes |
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.0 — 2026-12-14
+
+- Add an operator-only Linux `drain` command for explicitly listed Docker containers. Verify healthy scope, mount and shim evidence before recording it in a protected directory.
+- Require the same boot, systemd activations, missing device, inactive runtime, exclusive control and matching process identities before signaling through pidfds. Force requires a separate flag and a grace period.
+- Keep the watcher and inspector free of direct task signaling. Existing policies retain their serialized checkpoint keys. See [manual drain](docs/docker-drain.md) before enabling this option.
+
 ## 0.11.0 — 2026-12-14
 
 - Add opt-in `check_namespaces` to inspect other processes' visible mounts and references before recovering storage. Refuse an unknown previous device with this option. Report private usage separately in audits.

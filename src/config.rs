@@ -76,6 +76,8 @@ pub struct Recovery {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub check_namespaces: bool,
     pub check_orphans: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub drain_containers: Vec<String>,
     pub escalate_after_secs: Option<u64>,
     pub max_attempts: u32,
     pub initial_delay_secs: u64,
@@ -90,6 +92,7 @@ impl Default for Recovery {
             wait_for_release: false,
             check_namespaces: false,
             check_orphans: false,
+            drain_containers: Vec::new(),
             escalate_after_secs: None,
             max_attempts: 3,
             initial_delay_secs: 5,
@@ -353,6 +356,30 @@ impl Config {
                 return Err(format!("{}: recovery requires a unique UUID", mount.name));
             }
         }
+        let mut containers = HashSet::new();
+        for mount in &config.mounts {
+            let policy = &mount.recovery;
+            for id in &policy.drain_containers {
+                if id.len() != 64
+                    || !id
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    || !containers.insert(id)
+                {
+                    return Err("drain_containers needs unique full lowercase Docker IDs".into());
+                }
+                if !(policy.enabled
+                    && policy.check_namespaces
+                    && policy.check_orphans
+                    && config.drain_group(&mount.name).is_some())
+                {
+                    return Err(format!(
+                        "{}: drain_containers requires recovery, namespace and orphan checks and a resumable Docker group",
+                        mount.name
+                    ));
+                }
+            }
+        }
         let mut competitors = HashSet::new();
         for unit in &config.conflict_units {
             if !valid_conflict_unit(unit)
@@ -371,12 +398,57 @@ impl Config {
         }
         Ok(config)
     }
+
+    pub fn drain_group(&self, name: &str) -> Option<&Service> {
+        self.services.iter().find(|s| {
+            s.resume_after_loss
+                && s.mounts.iter().any(|m| m == name)
+                && DOCKER_UNITS
+                    .iter()
+                    .all(|u| s.members.iter().any(|m| m == u))
+        })
+    }
 }
+
+pub const DOCKER_UNITS: [&str; 3] = ["docker.socket", "docker.service", "containerd.service"];
 
 #[cfg(test)]
 mod tests {
     use super::*;
     const SAMPLE: &str = include_str!("../examples/mountguard.toml");
+
+    #[test]
+    fn drain_authority_needs_an_exact_id_and_all_guards() {
+        let id = "ab".repeat(32);
+        let input = include_str!("../examples/migration.toml")
+            .replace(
+                "# check_namespaces = true",
+                &format!(
+                    "check_namespaces = true\ncheck_orphans = true\ndrain_containers = ['{id}']"
+                ),
+            )
+            .replace(
+                "\"archive-api.service\", \"archive-api.socket\"",
+                "\"docker.service\", \"docker.socket\", \"containerd.service\"",
+            );
+        let parsed = Config::parse(&input).unwrap();
+        assert_eq!(
+            parsed.mounts[0].recovery.drain_containers,
+            std::slice::from_ref(&id)
+        );
+        for bad in [
+            input.replace(&id, "db"),
+            input.replace(&id, &id.to_uppercase()),
+            input.replace(&id, &format!("{id}', '{id}")),
+            input.replace("enabled = true", "enabled = false"),
+            input.replace("check_orphans = true", "check_orphans = false"),
+            input.replace("check_namespaces = true", "check_namespaces = false"),
+            input.replace("docker.socket", "other.socket"),
+            input.replace("resume_after_loss = true", "resume_after_loss = false"),
+        ] {
+            assert!(Config::parse(&bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn require_bound_companions_and_host_release_checks() {
@@ -402,6 +474,7 @@ mod tests {
     #[test]
     fn optional_host_checks_preserve_old_checkpoint_keys() {
         let previous = serde_json::to_string(&Config::parse(SAMPLE).unwrap()).unwrap();
+        assert!(!previous.contains("drain_containers"));
         assert!(!previous.contains("conflict_units"));
         assert!(!previous.contains("use_inspector"));
         assert!(!previous.contains("check_namespaces"));

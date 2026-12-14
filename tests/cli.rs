@@ -3,6 +3,21 @@ use std::process::{Command, Output};
 
 const SAMPLE: &str = "examples/mountguard.toml";
 
+#[cfg(target_os = "linux")]
+#[test]
+fn manual_drain_has_no_implicit_authority() {
+    let id = "f".repeat(64);
+    let args = ["-c", SAMPLE, "drain", "--container", &id, "--json"];
+    let output = run(&[&args[..], &["--check"]].concat(), 2);
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["error"], "container is not allowlisted");
+    run(
+        &[&args[..], &["--force", "--state-dir", "/nonexistent"]].concat(),
+        2,
+    );
+    run(&[&args[..], &["--apply", "--check"]].concat(), 2);
+}
+
 fn run(args: &[&str], code: i32) -> Output {
     let result = Command::new(env!("CARGO_BIN_EXE_mountguard"))
         .env_remove("MOUNTGUARD_DISCORD_WEBHOOK_FILE")

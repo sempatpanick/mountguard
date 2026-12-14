@@ -32,6 +32,13 @@ pub fn run(config: &Config, conflicts: &[String], json: bool) -> Result<u8, Stri
     };
     for (m, r) in config.mounts.iter().zip(&reports) {
         let policy = &m.recovery;
+        if !policy.drain_containers.is_empty() {
+            add(
+                "review",
+                &m.name,
+                "manual Docker drain enabled, verify each healthy identity with drain --check and record it before a loss",
+            );
+        }
         if !policy.enabled {
             add("blocker", &m.name, "no enabled recovery policy")
         }

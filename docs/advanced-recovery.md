@@ -19,6 +19,8 @@ The dry run skips raw probes, the runtime scan, service calls and checkpoint wri
 
 With `check_orphans = true` under `[mounts.recovery]`, candidates anywhere on the host or inspection failures block the corresponding mount or cleanup operation. Use this on a host with system-wide Docker and containerd. Live restore, alternative managers and task churn can produce false positives. Restricted procfs, other cgroup layouts and PID namespaces may hide tasks. This is a host-wide precaution. It cannot identify every process using a particular disk.
 
+If an ownerless task survives a storage incident, keep the controller stopped. The separate [manual Docker drain](docker-drain.md) requires a full ID allowlist and identity evidence collected before the incident. The orphan scan alone grants no authority.
+
 ## Recover a workload group
 
 Use a dedicated systemd target named `mountguard-*.target`. For an existing local group, review the [custom target policy](migration.md#reuse-an-existing-systemd-group). For example, a local `mountguard-archive.target` could contain the following unit section.

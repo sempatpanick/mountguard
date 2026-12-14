@@ -7,6 +7,8 @@ mod diagnostics;
 mod discord;
 #[cfg(target_os = "linux")]
 mod discovery;
+#[cfg(target_os = "linux")]
+mod drain;
 #[cfg(any(target_os = "linux", test))]
 mod events;
 #[cfg(target_os = "linux")]
@@ -100,6 +102,9 @@ enum Command {
     },
     /// Report suspected Docker and containerd leftovers on the host
     Orphans,
+    /// Record or review one allowlisted Docker container. Signaling requires --apply.
+    #[cfg(target_os = "linux")]
+    Drain(drain::Options),
     /// Verify applications explicitly marked for health checks
     Health,
     /// Monitor mounts in the foreground and report changes
@@ -255,6 +260,9 @@ fn snapshot(config: &Config) -> Result<Vec<diagnostics::Report<'_>>, String> {
 #[cfg(target_os = "linux")]
 fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
     use std::io::{self, Write};
+    if let Command::Drain(options) = &cli.command {
+        return drain::run(config, options, cli.json);
+    }
     if let Command::Audit { conflicts } = &cli.command {
         return audit::run(config, conflicts, cli.json);
     }
@@ -307,7 +315,12 @@ fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
         if state_dir.is_some() && !(*recover || *manage_services) {
             return Err("--state-dir requires --recover or --manage-services".into());
         }
-        let _lock = if *recover || state_dir.is_some() {
+        let controls_drain_group = *manage_services
+            && config
+                .mounts
+                .iter()
+                .any(|m| !m.recovery.drain_containers.is_empty());
+        let _lock = if *recover || controls_drain_group || state_dir.is_some() {
             Some(recovery::lock()?)
         } else {
             None
