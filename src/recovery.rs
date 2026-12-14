@@ -114,6 +114,37 @@ struct Saved {
     paused: bool,
     #[serde(default)]
     previous_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reconnect: Option<Reconnect>,
+}
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Reconnect {
+    Waiting,
+    Returned(u64),
+}
+
+impl Saved {
+    // A return can grant one new window for filesystem work only. Never
+    // change 'since': the signal deadline and teardown age depend on it.
+    fn mount_deadline(&self, policy: &Recovery) -> Option<u64> {
+        let start = match self.reconnect {
+            None => self.since,
+            Some(Reconnect::Waiting) => return None,
+            Some(Reconnect::Returned(at)) => at,
+        };
+        policy.escalate_after_secs.map(|s| start.saturating_add(s))
+    }
+
+    fn can_wait(&self, policy: &Recovery, now: u64) -> bool {
+        policy.wait_for_reconnect
+            && self.reconnect.is_none()
+            && !self.paused
+            && self.attempts == 0
+            && self.previous_device.is_some()
+            && self.mount_deadline(policy).is_some_and(|end| now < end)
+    }
 }
 
 pub(crate) fn now_secs() -> u64 {
@@ -235,6 +266,14 @@ impl Controller {
                 if s.attempts > p.max_attempts || s.since == 0 {
                     return Err("invalid recovery counters".into());
                 }
+                if s.reconnect.is_some()
+                    && (!p.wait_for_reconnect
+                        || s.previous_device.is_none()
+                        || matches!(s.reconnect, Some(Reconnect::Waiting) if s.attempts != 0)
+                        || matches!(s.reconnect, Some(Reconnect::Returned(0))))
+                {
+                    return Err("invalid reconnect checkpoint".into());
+                }
                 // A restart can extend a delay but must never shorten it.
                 let next = if s.attempts > 0 && s.attempts < p.max_attempts {
                     let delay = (p.initial_delay_secs << (s.attempts - 1)).min(p.max_delay_secs);
@@ -319,10 +358,35 @@ impl Controller {
             }
             let saved = self.saved.get_mut(name).unwrap();
             let incident = self.incidents.entry(name.clone()).or_default();
+            let lost = matches!(report.state, State::Missing | State::DeviceMissing);
+            let stopped = || {
+                config
+                    .drain_group(name)
+                    .is_some_and(|g| services.stop_recorded(g))
+            };
+            if matches!(saved.reconnect, Some(Reconnect::Waiting)) && !saved.paused {
+                if !lost || !stopped() {
+                    saved.paused = true;
+                } else if device(mount).is_err() {
+                    continue;
+                } else {
+                    saved.reconnect = Some(Reconnect::Returned(now_secs()));
+                    self.checkpoint()?;
+                    announce(
+                        events,
+                        mount,
+                        0,
+                        "UUID device returned, rechecking storage",
+                        None,
+                    );
+                    sooner(&mut schedule, Duration::from_secs(1));
+                    continue;
+                }
+            }
             if saved.paused
-                || policy
-                    .escalate_after_secs
-                    .is_some_and(|secs| now_secs().saturating_sub(saved.since) >= secs)
+                || saved
+                    .mount_deadline(policy)
+                    .is_some_and(|end| now_secs() >= end)
             {
                 let action = "recovery paused, inspect manually";
                 if incident.blocked.replace(action) != Some(action) {
@@ -336,7 +400,7 @@ impl Controller {
                 continue;
             }
             if !dry
-                && matches!(report.state, State::Missing | State::DeviceMissing)
+                && lost
                 && let Some(auto) = &mut self.automatic
                 && let Some(limit) = policy.escalate_after_secs
                 && auto.waiting(
@@ -355,6 +419,33 @@ impl Controller {
             if breaker_open {
                 continue;
             }
+            // Enter only after the drain inventory is empty and systemd
+            // has released the previously active group in this boot.
+            if !dry
+                && lost
+                && saved.can_wait(policy, now_secs())
+                && stopped()
+                && saved.previous_device.as_deref().is_some_and(|old| {
+                    matches!(linux::identify(old, &mount.uuid), Ok(Identity::Absent))
+                })
+                && matches!(
+                    Path::new("/dev/disk/by-uuid")
+                        .join(&mount.uuid)
+                        .try_exists(),
+                    Ok(false)
+                )
+            {
+                saved.reconnect = Some(Reconnect::Waiting);
+                self.checkpoint()?;
+                announce(
+                    events,
+                    mount,
+                    0,
+                    "workloads stopped, waiting for SSD reconnect",
+                    None,
+                );
+                continue;
+            }
             if policy.wait_for_release && report.state == State::DeviceMissing {
                 if policy.cleanup_overlays && !dry {
                     let prepared = (|| {
@@ -370,9 +461,7 @@ impl Controller {
                         if now_secs().saturating_sub(saved.since) < 15 {
                             return Err("waiting for Docker mounts to settle");
                         }
-                        let deadline = policy
-                            .escalate_after_secs
-                            .map(|s| saved.since.saturating_add(s));
+                        let deadline = saved.mount_deadline(policy);
                         crate::overlay::Plan::prepare(config, mount, prior, stamp, deadline)
                     })();
                     let plan = match prepared {
@@ -846,6 +935,39 @@ mod tests {
 
     fn example() -> Config {
         Config::parse(include_str!("../examples/recovery.toml")).unwrap()
+    }
+
+    #[test]
+    fn only_one_reconnect_window_and_no_extension_for_signals() {
+        let mut policy = Recovery {
+            escalate_after_secs: Some(600),
+            ..Recovery::default()
+        };
+        let mut saved = Saved {
+            since: 100,
+            previous_device: Some("8:1".into()),
+            ..Saved::default()
+        };
+        assert!(!saved.can_wait(&policy, 110));
+        policy.wait_for_reconnect = true;
+        assert!(saved.can_wait(&policy, 699));
+        assert!(!saved.can_wait(&policy, 700));
+        saved.attempts = 1;
+        assert!(!saved.can_wait(&policy, 110));
+        saved.attempts = 0;
+        saved.paused = true;
+        assert!(!saved.can_wait(&policy, 110));
+        saved.paused = false;
+        saved.reconnect = Some(Reconnect::Waiting);
+        let restart =
+            |s: &Saved| serde_json::from_slice::<Saved>(&serde_json::to_vec(s).unwrap()).unwrap();
+        saved = restart(&saved);
+        assert_eq!(saved.mount_deadline(&policy), None);
+        saved.reconnect = Some(Reconnect::Returned(2000));
+        saved = restart(&saved);
+        assert_eq!(saved.mount_deadline(&policy), Some(2600));
+        assert_eq!(saved.since, 100);
+        assert!(!saved.can_wait(&policy, 2001));
     }
 
     #[test]

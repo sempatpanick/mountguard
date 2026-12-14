@@ -150,6 +150,7 @@ exit_healthy_extras() {
 if test -n "${spare:-}"; then
     sed -i '/^enabled=true/a cleanup_overlays=true' policy
     sed -i '/^enabled=true/a persist_drain=true' policy
+    sed -i '/^enabled=true/a wait_for_reconnect=true' policy
     sed -i '/^manage=true/a allow_loss_failures=["docker.service","containerd.service"]' policy
     overlay_flag=--cleanup-overlays
     extra_cohort healthy
@@ -200,6 +201,9 @@ if test -n "${spare:-}"; then
 fi
 # With the runtime down, a changed activation must still prevent action.
 mount --bind empty /sys/dev/block
+if test -n "${spare:-}"; then
+    unlink "/dev/disk/by-uuid/$uuid"
+fi
 echo inactive >status
 if test -n "${spare:-}"; then
     # A different boot or a reused PID cannot authorize a signal. Isolate
@@ -251,6 +255,17 @@ wait_log 'observed systemd stop'
 # Host release and late disk return. The workload must only resume once,
 # after the marker has been read back on the remounted filesystem.
 if test -n "${spare:-}"; then
+    # Model a power outage much longer than the original drain window.
+    # Age only the isolated test checkpoint, never the system clock.
+    wait_log 'workloads stopped, waiting for SSD reconnect'
+    stop_watcher
+    sed -i 's/"since":[0-9]*/"since":1/' state/recovery.json
+    grep -q '"since":1,' state/recovery.json
+    start_watcher
+    sleep 2
+    kill -0 "$watcher"
+    test ! -e actions
+    if grep -q 'recovery paused' journal; then exit 1; fi
     preview() {
         "$mg" -c policy release-overlays --mount test --mount-id "$mid" --device "$old" --activation "$1"
     }
@@ -270,6 +285,7 @@ if test -n "${spare:-}"; then
     grep -q 'would release' planned
     mountpoint -q "$rootfs"
     wait_log 'released stale Docker overlays and parent'
+    grep -q 'UUID device returned, rechecking storage' journal
     for _ in $(seq 1 200); do test ! -f interrupted || break; sleep 0.1; done
     test -f interrupted
     mkdir lost-again

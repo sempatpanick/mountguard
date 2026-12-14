@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.0 — 2026-12-14
+
+- Add [`wait_for_reconnect`](docs/docker-drain.md#waiting-for-ssd-power-to-return) for persistent Docker recovery. After verified workload shutdown, the watcher can wait for an absent SSD across same-boot watcher restarts.
+- Give filesystem recovery one new deadline when the UUID device returns. Keep the original deadline for signaling processes, the mount attempt limit and the disconnect breaker.
+- Test delayed return, overlay release and workload recovery on disposable ext4 storage with 49 container IDs.
+
 ## 1.2.0 — 2026-12-14
 
 - Add an optional [persistent Docker recovery policy](docs/docker-drain.md#restart-during-a-storage-outage) and systemd drop-in. The controller can start with missing storage and revalidate same-boot identities before resuming cleanup.

@@ -1,6 +1,6 @@
 # MountGuard
 
-Check whether a Linux mount points to the storage you expect.
+Monitor Linux storage and automatically recover a disconnected drive and its workloads when it returns.
 
 An empty `/srv` directory can still exist after a USB SSD disappears. A script that checks only for the directory can then write backups to the root filesystem. MountGuard checks for an exact mount and compares the filesystem type, UUID mapping, block device and read-only flags.
 
@@ -14,6 +14,12 @@ external-ssd  /srv  Missing  no mount at this exact path
 **MountGuard monitors local ext4 and XFS volumes in observation-only mode by default.** The default check uses metadata. An optional [direct read probe](docs/configuration.md#disk-io-health) can detect a stalled disk even while its mount and UUID still match.
 
 Mount recovery and service control each require explicit configuration and a command-line flag. Stale unmounts require a second opt-in and a previously verified identity. MountGuard never forces an unmount, formats or repairs a filesystem.
+
+## Recover a server after an SSD loses power
+
+For a USB-to-SATA SSD mounted at `/srv`, keep the host's device-bound mount and storage readiness checks. Configure [mount recovery](docs/recovery.md) and [an existing systemd workload group](docs/migration.md#reuse-an-existing-systemd-group). After a witnessed loss and verified shutdown, MountGuard checks the returning filesystem, remounts it and resumes the previously active group. A configured direct read must pass before startup.
+
+For Docker data on that drive, review [persistent recovery and long outages](docs/docker-drain.md#waiting-for-ssd-power-to-return). Keep only one mount recovery controller active. A first boot without an established workload identity still needs a separate boot policy. If the drive keeps disconnecting under load, stabilize the connection and check the filesystem before trying again.
 
 ## Try it
 

@@ -95,6 +95,8 @@ pub struct Recovery {
     pub auto_drain: Option<DrainMode>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub persist_drain: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub wait_for_reconnect: bool,
     pub escalate_after_secs: Option<u64>,
     pub max_attempts: u32,
     pub initial_delay_secs: u64,
@@ -113,6 +115,7 @@ impl Default for Recovery {
             drain_containers: Vec::new(),
             auto_drain: None,
             persist_drain: false,
+            wait_for_reconnect: false,
             escalate_after_secs: None,
             max_attempts: 3,
             initial_delay_secs: 5,
@@ -402,6 +405,12 @@ impl Config {
         let mut automatic = false;
         for mount in &config.mounts {
             let policy = &mount.recovery;
+            if policy.wait_for_reconnect && !policy.persist_drain {
+                return Err(format!(
+                    "{}: wait_for_reconnect requires persist_drain",
+                    mount.name
+                ));
+            }
             if policy.persist_drain && (!policy.cleanup_overlays || policy.auto_drain.is_none()) {
                 return Err(format!(
                     "{}: persist_drain requires cleanup_overlays and auto_drain",
@@ -552,6 +561,27 @@ mod tests {
         let persistent = overlay.replace(
             "cleanup_overlays = true",
             "cleanup_overlays = true\npersist_drain = true\nauto_drain = 'term'",
+        );
+        let reconnect = |s: &str| {
+            s.replace(
+                "[mounts.recovery]",
+                "[mounts.recovery]\nwait_for_reconnect = true",
+            )
+        };
+        assert!(
+            Config::parse(&reconnect(&persistent)).unwrap().mounts[0]
+                .recovery
+                .wait_for_reconnect
+        );
+        assert!(
+            Config::parse(&reconnect(&overlay))
+                .unwrap_err()
+                .contains("persist_drain")
+        );
+        assert!(
+            !serde_json::to_string(&Config::parse(&persistent).unwrap())
+                .unwrap()
+                .contains("wait_for_reconnect")
         );
         assert!(
             Config::parse(&persistent).unwrap().mounts[0]

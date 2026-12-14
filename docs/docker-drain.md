@@ -80,6 +80,14 @@ After a same-boot restart, the watcher checks the saved mount, device loss, grou
 
 Before requesting a managed restart, the watcher saves the verified replacement mount and start time. If the disk disappears again before startup finishes, both daemons must have started within that transaction. The watcher has 180 seconds to validate the interrupted start. It can recognize new processes only for previously enrolled IDs with the same trusted shim executable and exact runtime layout. A surviving init must have the recorded device mounted and belong to a private PID namespace. An empty scope may leave just its verified shim. An ordinary startup error alone cannot authorize cleanup. Once the group and full container inventory are healthy, the watcher records the new identities automatically.
 
+## Waiting for SSD power to return
+
+The default incident deadline includes time spent without a device. For a dedicated volume with `persist_drain = true`, set `wait_for_reconnect = true` in `[mounts.recovery]` to allow a long outage. Use the same watcher flags as for persistent drain. This changes the checkpoint policy. Upgrade only with reviewed state and a healthy baseline.
+
+The watcher must observe the old device and UUID link absent, finish the drain and record the previously active group's stop before the original deadline and before spending a mount attempt. It then saves the wait in `recovery.json`. While waiting it issues no more signals or mount commands. A same-boot restart can resume the wait. A fresh controller with unknown prior storage cannot claim this authority.
+
+The first observed return of the UUID device opens one new `escalate_after_secs` window for filesystem checks, overlay release and remounting. The signal deadline stays tied to the original loss. A second disappearance before a verified match cannot renew the window. Existing identity checks, pauses, retry limits and the disconnect breaker still apply. If the SSD returns before shutdown completes, the original deadline applies.
+
 ## Repeated disconnects
 
 For `watch --auto-drain`, a verified attachment followed by a missing mount or missing block device counts as one loss. Repeated missing samples and failed read probes add no further losses. Three distinct losses in a rolling ten-minute window open the circuit breaker. It persists in `disconnects.json` in the state directory across successful short remounts and controller restarts. Keep that directory on persistent storage to retain it across reboots.
