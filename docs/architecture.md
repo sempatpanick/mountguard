@@ -7,7 +7,8 @@ MountGuard performs one inspection per diagnostic command or repeats it in the f
 3. The lookup walks the target's prefixes from `/`. An ancestor alone cannot satisfy a check. Multiple entries at one prefix or a broken parent chain are ambiguous. A subdirectory bind mount also yields `unknown`.
 4. `diagnostics.rs` checks the filesystem type and calls a device lookup supplied by the host. The Linux implementation looks for `/sys/dev/block/MAJOR:MINOR` and follows the expected UUID link to a block device. It compares the device node's `st_rdev` with the mounted device number. Display names like `/dev/sda1` can change.
 5. Once identity matches, either a read-only mount flag or a read-only superblock flag causes `read_only`. Only positive evidence for every configured mount permits exit 0.
-6. The CLI reads the mount table again. A change anywhere in the table invalidates the snapshot. One-shot commands return exit 2. A busy namespace may require a retry.
+6. For configured [disk probes](configuration.md#disk-io-health), `io_probe.rs` runs the same executable in a child process. The worker pins a regular file with `O_PATH`, checks its mount ID against mountinfo and reopens the descriptor for one aligned direct read. The controller limits each worker by elapsed time. It rechecks identities after probing.
+7. The CLI reads the mount table again. A change anywhere in the table invalidates the snapshot. One-shot commands return exit 2. A busy namespace may require a retry.
 
 `watch` retains the previous inspection result in memory. It compares complete reports, including device numbers and flags, so a device change is visible even if the state still matches. Snapshot errors are events and polling continues. Configuration errors stop the process before polling begins.
 
@@ -31,7 +32,7 @@ The [recovery controller](recovery.md) runs after change reporting and optional 
 
 MountGuard trusts the kernel view and the local udev database. Cloned UUIDs, stale links and reused device numbers can make those sources misleading. A whole-filesystem bind mount can resemble a direct mount. Containers may hide devices or expose a different namespace.
 
-The process never probes files on the target for liveness. Missing sysfs metadata can suggest a stale mount, while a hung device can still have valid metadata. Even two matching snapshots cannot prevent a change between a check and the next operation. Keep existing service dependencies and storage safeguards in place.
+Metadata alone can look healthy while I/O hangs. An optional marker read samples one block. Even two matching snapshots cannot prevent a change between a check and the next operation. Keep existing service dependencies and storage safeguards in place.
 
 ## References
 

@@ -18,7 +18,10 @@ fn health(target: &Service, reports: &[Report<'_>]) -> Health {
     for name in &target.mounts {
         match reports.iter().find(|r| r.name == name).map(|r| r.state) {
             Some(State::Matched) => {}
-            Some(State::Unknown) | None => health = Health::Uncertain,
+            // A probe problem blocks a start but cannot authorize a stop.
+            Some(State::Unknown | State::IoError | State::IoTimeout) | None => {
+                health = Health::Uncertain
+            }
             _ => return Health::Failed,
         }
     }
@@ -289,6 +292,16 @@ fn verify(service: &Service, reports: &[Report<'_>]) -> Result<(), String> {
 pub fn check(config: &Config, reports: &[Report<'_>], json: bool) -> Result<u8, String> {
     let mut results = Vec::new();
     let mut ok = true;
+    let mut disks = Vec::new();
+    for (mount, report) in config.mounts.iter().zip(reports) {
+        if mount.io_timeout_secs.is_some() {
+            ok &= report.state == State::Matched;
+            if !json {
+                println!("{}  {:?}  {}", report.name, report.state, report.detail);
+            }
+            disks.push(report);
+        }
+    }
     for service in config.services.iter().filter(|s| s.verify) {
         let result = verify(service, reports);
         ok &= result.is_ok();
@@ -298,11 +311,15 @@ pub fn check(config: &Config, reports: &[Report<'_>], json: bool) -> Result<u8, 
         }
         results.push(serde_json::json!({"target":service.label(),"detail":detail}));
     }
-    if results.is_empty() {
-        return Err("health requires at least one service with verify = true".into());
+    if results.is_empty() && disks.is_empty() {
+        return Err("health requires io_timeout_secs or a service with verify = true".into());
     }
     if json {
-        println!("{}", serde_json::json!({"ok":ok,"services":results}))
+        let mut output = serde_json::json!({"ok":ok,"services":results});
+        if !disks.is_empty() {
+            output["mounts"] = serde_json::json!(disks);
+        }
+        println!("{output}");
     }
     Ok(u8::from(!ok))
 }
@@ -697,6 +714,14 @@ mod tests {
             Ok(Some("stopped"))
         );
         reports[0].state = State::Matched;
+        for state in [State::IoError, State::IoTimeout] {
+            reports[1].state = state;
+            assert_eq!(health(&s, &reports), Health::Uncertain);
+            assert_eq!(
+                c.step(&s, health(&s, &reports), false, |_| panic!()),
+                Ok(None)
+            );
+        }
         for state in [
             State::Missing,
             State::WrongDevice,

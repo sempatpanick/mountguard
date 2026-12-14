@@ -16,6 +16,8 @@ mod handoff;
 #[cfg(target_os = "linux")]
 mod inspector;
 #[cfg(target_os = "linux")]
+mod io_probe;
+#[cfg(target_os = "linux")]
 mod linux;
 #[cfg(any(target_os = "linux", test))]
 mod mountinfo;
@@ -62,6 +64,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    ProbeIo { path: PathBuf, mount_id: u64 },
     /// Handle one reference scan on a systemd connection
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
@@ -105,7 +110,7 @@ enum Command {
     /// Record or review one allowlisted Docker container. Signaling requires --apply.
     #[cfg(target_os = "linux")]
     Drain(drain::Options),
-    /// Verify applications explicitly marked for health checks
+    /// Verify configured disk reads and application health checks
     Health,
     /// Monitor mounts in the foreground and report changes
     Watch {
@@ -167,6 +172,10 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: &Cli) -> Result<u8, String> {
+    #[cfg(target_os = "linux")]
+    if let Command::ProbeIo { path, mount_id } = &cli.command {
+        return Ok(io_probe::read_marker(path, *mount_id));
+    }
     if matches!(cli.command, Command::Init) {
         if cli.json {
             return Err("init produces TOML, remove --json".into());
@@ -214,8 +223,16 @@ fn run(cli: &Cli) -> Result<u8, String> {
         let services = config.services.len();
         let managed = config.services.iter().filter(|s| s.manage).count();
         let recoverable = config.mounts.iter().filter(|m| m.recovery.enabled).count();
+        let probes = config
+            .mounts
+            .iter()
+            .filter(|m| m.io_timeout_secs.is_some())
+            .count();
         if cli.json {
             let mut result = json!({"valid":true, "mounts":count});
+            if probes > 0 {
+                result["io_probes"] = json!(probes);
+            }
             if recoverable > 0 {
                 result["recoverable"] = json!(recoverable);
             }
@@ -226,6 +243,9 @@ fn run(cli: &Cli) -> Result<u8, String> {
             println!("{result}");
         } else {
             println!("Configuration valid ({count} configured)");
+            if probes > 0 {
+                println!("{probes} direct read probes configured");
+            }
             if recoverable > 0 {
                 println!("{recoverable} mounts eligible for recovery");
             }
@@ -250,11 +270,26 @@ fn diagnose(_: &Cli, _: &Config) -> Result<u8, String> {
 fn snapshot(config: &Config) -> Result<Vec<diagnostics::Report<'_>>, String> {
     let snapshot = linux::table()?;
     let entries = mountinfo::parse(&snapshot)?;
-    let reports: Vec<_> = config
+    let mut reports: Vec<_> = config
         .mounts
         .iter()
         .map(|m| diagnostics::inspect(m, &entries, linux::identify))
         .collect();
+    io_probe::check(config, &entries, &mut reports);
+    // Device links can change during a slow read without changing mountinfo.
+    if config.mounts.iter().any(|m| m.io_timeout_secs.is_some()) {
+        use diagnostics::State;
+        for (mount, report) in config.mounts.iter().zip(&reports) {
+            let current = diagnostics::inspect(mount, &entries, linux::identify);
+            let before = match report.state {
+                State::IoError | State::IoTimeout => State::Matched,
+                state => state,
+            };
+            if current.state != before {
+                return Err("device identity changed during inspection, retry the check".into());
+            }
+        }
+    }
     if snapshot != linux::table()? {
         return Err("mount table changed during inspection, retry the check".into());
     }

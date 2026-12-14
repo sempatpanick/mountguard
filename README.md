@@ -11,7 +11,9 @@ external-ssd  /srv  Missing  no mount at this exact path
   observed  -  device=-  mode=-
 ```
 
-**MountGuard monitors local ext4 and XFS volumes in observation-only mode by default.** Mount recovery and service control each require explicit configuration and a command-line flag. Stale unmounts require a second opt-in and a previously verified identity. MountGuard never forces an unmount, formats or repairs a filesystem. A match describes the metadata at inspection time. The disk can still be unresponsive or disconnect after the check.
+**MountGuard monitors local ext4 and XFS volumes in observation-only mode by default.** The default check uses metadata. An optional [direct read probe](docs/configuration.md#disk-io-health) can detect a stalled disk even while its mount and UUID still match.
+
+Mount recovery and service control each require explicit configuration and a command-line flag. Stale unmounts require a second opt-in and a previously verified identity. MountGuard never forces an unmount, formats or repairs a filesystem.
 
 ## Try it
 
@@ -51,7 +53,7 @@ Configuration validation works on Windows too. Live diagnostics require Linux wi
 | `trial-generator` | Print a single-boot systemd generator. Use `--check` on Linux to inspect placement without installing it |
 | `orphans` | Report suspected Docker and containerd leftovers on the host |
 | `drain` | Linux only. [Check, record or manually drain](docs/docker-drain.md) one authorized Docker container after device loss |
-| `health` | Check configured applications and their required storage |
+| `health` | Check configured disk probes and applications with their required storage |
 | `watch` | Print the first snapshot and subsequent changes |
 
 Use `-c FILE` or `--config FILE` to override `/etc/mountguard/config.toml`. JSON is available for diagnostics and `trial-generator --check`. Omit `--json` when printing TOML or a generator script.
@@ -61,6 +63,10 @@ Use `-c FILE` or `--config FILE` to override `/etc/mountguard/config.toml`. JSON
 | 0 | Command succeeded. For diagnostics, every mount matched. |
 | 1 | A mount or configured health check failed, the audit found blockers, or the orphan scan found candidates. |
 | 2 | Invalid arguments, bad configuration, unsupported system or unreliable mount table. |
+
+## Detect a stalled disk
+
+Prepare a [4 KiB marker](docs/configuration.md#disk-io-health) on each verified volume you want to test, then set `io_timeout_secs = 3` in its `[[mounts]]` table. Run `mountguard -c config.toml health --json` as the watcher account. A timeout or failed read gives exit 1 and blocks workload restart. A probe failure alone cannot authorize an unmount, service stop or container termination. A successful read covers one block and says nothing about writes.
 
 ## Watch for changes
 

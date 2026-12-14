@@ -62,6 +62,8 @@ pub struct Mount {
     pub path: String,
     pub uuid: String,
     pub filesystem: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_timeout_secs: Option<u64>,
     #[serde(default)]
     pub recovery: Recovery,
 }
@@ -176,6 +178,11 @@ impl Config {
                 ));
             }
             uuid.make_ascii_lowercase();
+            if let Some(seconds) = mount.io_timeout_secs
+                && !(1..=30).contains(&seconds)
+            {
+                return Err(format!("{name}: io_timeout_secs must be between 1 and 30"));
+            }
             let recovery = &mount.recovery;
             if !(1..=10).contains(&recovery.max_attempts)
                 || recovery.initial_delay_secs == 0
@@ -436,6 +443,28 @@ pub const DOCKER_UNITS: [&str; 3] = ["docker.socket", "docker.service", "contain
 mod tests {
     use super::*;
     const SAMPLE: &str = include_str!("../examples/mountguard.toml");
+
+    #[test]
+    fn io_probe_is_optional_bounded_and_part_of_the_policy() {
+        let policy = Config::parse(SAMPLE).unwrap();
+        assert!(
+            !serde_json::to_string(&policy)
+                .unwrap()
+                .contains("io_timeout_secs")
+        );
+        for value in ["0", "-1", "31", "true", "1.5"] {
+            assert!(Config::parse(&format!("{SAMPLE}\nio_timeout_secs={value}")).is_err());
+        }
+        for seconds in [1, 30] {
+            let cfg = Config::parse(&format!("{SAMPLE}\nio_timeout_secs={seconds}")).unwrap();
+            assert_eq!(cfg.mounts[0].io_timeout_secs, Some(seconds));
+            assert!(
+                serde_json::to_string(&cfg)
+                    .unwrap()
+                    .contains("io_timeout_secs")
+            );
+        }
+    }
 
     #[test]
     fn drain_authority_needs_an_exact_id_and_all_guards() {

@@ -63,7 +63,8 @@ udevadm settle --timeout=10
 test "/dev/disk/by-uuid/$uuid" -ef "$loop"
 mount -o nodev,nosuid,noexec "$loop" pool/data
 echo "$uuid" >pool/data/proof
-sha256sum pool/data/proof >checks
+printf '%4096s' ' ' | tr ' ' M >pool/data/.mountguard-probe
+sha256sum pool/data/proof pool/data/.mountguard-probe >checks
 unit=$(systemd-escape --path --suffix=mount "$dir/pool/data")
 printf 'UUID=%s %s ext4 defaults,nodev,nosuid,noexec 0 0\n' "$uuid" "$dir/pool/data" >fstab
 printf '[Unit]\nWants=%s %s\nBindsTo=%s\nAfter=%s\n' "$worker" "$mirror" "$unit" "$unit" >"$units/$group"
@@ -82,6 +83,7 @@ name = "volume"
 path = "$dir/pool/data"
 uuid = "$uuid"
 filesystem = "ext4"
+io_timeout_secs = 3
 [mounts.recovery]
 enabled = true
 wait_for_release = true
@@ -176,16 +178,17 @@ holder=$!
 for i in {1..50}; do test ! -f holding || break; sleep 0.1; done
 test -f holding
 if test "${3:-}" = --docker; then
-    # Build an offline fixture containing just the local sleep executable
-    # and its loader. The only bind source is the disposable ext4 volume.
+    # Use local binaries and their loaders. The only bind source is the
+    # disposable ext4 volume.
     mkdir rootfs
-    mapfile -t libs < <(ldd /usr/bin/sleep | awk '/=> \// {print $3} $1 ~ /^\// {print $1}')
-    cp -L --parents /usr/bin/sleep "${libs[@]}" rootfs
+    mapfile -t libs < <(ldd /usr/bin/sleep /usr/bin/sha256sum | awk '/=> \// {print $3} $1 ~ /^\/.*[^:]$/ {print $1}' | sort -u)
+    cp -L --parents /usr/bin/sleep /usr/bin/sha256sum "${libs[@]}" rootfs
     image_id=$(tar -C rootfs -cf - . | docker import -)
     container=$(docker run -d --init --network none --read-only \
         --mount "type=bind,src=$dir/pool/data,dst=/data,readonly" \
         --workdir /data "$image_id" /usr/bin/sleep 120)
     test "$(docker inspect -f '{{.State.Running}}' "$container")" = true
+    docker exec "$container" /usr/bin/sha256sum /data/proof /data/.mountguard-probe >before
     sed -i '/^check_namespaces/a check_orphans = true' policy
     "$mg" -c policy orphans --json | jq -e '.suspected_orphans == []'
 fi
@@ -212,7 +215,7 @@ if test -n "$container"; then
         --argjson pid "$(stat -Lc %i /proc/self/ns/pid)" \
         '{version:$version,devices:[$device],mount_ns:$mount,pid_ns:$pid,check_namespaces:true}' \
         | "$mg" inspect-references | jq -e '.Ok.peer_mount_processes > 0 and .Ok.peer_references > 0'
-    release_container
+    timeout 20 docker stop --timeout -1 "$container"
     echo 'Docker held the private bind until graceful stop'
 fi
 wait_for 'mount command completed'
@@ -223,6 +226,13 @@ echo 'Private namespace release, ordering-only retention and companion resume pa
 "$mg" -c policy health
 sha256sum -c checks
 stop_watch
+if test -n "$container"; then
+    # Host-managed container startup is independent of the resumed systemd group.
+    docker start "$container"
+    docker exec "$container" /usr/bin/sha256sum /data/proof /data/.mountguard-probe >after
+    cmp before after
+    release_container
+fi
 # Losing the runtime generator restores the original unit on reload.
 rm "$generator"
 systemctl daemon-reload

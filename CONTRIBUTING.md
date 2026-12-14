@@ -21,6 +21,35 @@ Run the systemd tests only on a disposable VM with systemd and jq. The group and
 
 For a change to diagnostics, include the expected state, exit code and JSON fields. Cover missing evidence and an ordinary successful lookup. Preserve read-only behavior. Keep experiments with disconnection or damaged filesystems on disposable test systems.
 
+## Recovery and stability tests
+
+Use a disposable Linux VM with root access, loop devices, ext4 and XFS tools, util-linux, GNU coreutils and device-mapper. Run from the repository root after building the release binary.
+
+```sh
+mg=target/release/mountguard
+sudo sh tests/io-loop.sh "$mg" ext4 --stall
+for fs in ext4 xfs; do
+    sudo env MOUNTGUARD_TEST_CYCLES=60 sh tests/io-loop.sh "$mg" "$fs" --cycles
+done
+rustc --edition 2024 tests/fixtures/shim.rs -o target/test-shim
+sudo sh tests/drain-loop.sh "$mg" target/test-shim
+sudo bash tests/systemd-trial.sh "$mg" --disposable-vm --docker
+```
+
+The stall test suspends a temporary device-mapper target, checks the timeout and outstanding worker count, then resumes I/O. The cycle test unmounts an image and withdraws its UUID link inside a private namespace. It restarts the watcher during one outage, verifies the payload and marker after each remount and checks memory, children, descriptors and duplicate actions. CI runs six cycles per filesystem. Manual CI runs accept 4–500 cycles. For longer local runs increase `MOUNTGUARD_TEST_CYCLES`.
+
+The interrupted runtime test uses a private PID namespace, real pidfds and fixture responses for Docker, systemd and cgroups. It checks refusal on changed identity or unlisted tasks, preview, escalation, survival of an unrelated process and a single restart after verified storage returns. The separate systemd trial requires a running Docker engine and jq. It stops and restarts a real container around the remount and compares file hashes from inside the container.
+
+### USB hardware acceptance
+
+Only use a disposable USB disk on an isolated test host. Unexpected removal can lose data. Set up one non-root mount, its marker, any application checks and a separate reviewed recovery controller. Keep the executable and config on independent storage. With jq and Bash installed, run the observer in another terminal.
+
+```sh
+bash tests/usb-acceptance.sh --disposable-host target/release/mountguard test.toml 3 180
+```
+
+The observer never performs recovery. Disconnect the test disk when prompted, then reconnect it after confirmed loss. The test requires the old device and UUID link to disappear, the same identity to return and two consecutive successful read and health checks. The last arguments set cycles and the per-phase time limit in seconds. Record the host, USB bridge, kernel and recovery times. Check application data and logs separately. A simulated outage does not establish hardware acceptance.
+
 ## Pull requests
 
 Describe the failure or use case, how the change addresses it, and which platforms you tested. Update examples and documentation when the CLI changes. Commit `Cargo.lock` with dependency updates.

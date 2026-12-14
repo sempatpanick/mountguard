@@ -4,3 +4,5 @@ name = "external-ssd"
 path = "/srv"
 uuid = "12345678-abcd-4321-9876-abcdef123456"
 filesystem = "ext4"
+# Only after preparing .mountguard-probe as described in docs/configuration.md:
+# io_timeout_secs = 3

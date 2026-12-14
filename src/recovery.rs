@@ -200,7 +200,14 @@ impl Controller {
         }
         for (mount, report) in config.mounts.iter().zip(reports) {
             let policy = &mount.recovery;
-            if !policy.enabled || report.state == State::Matched {
+            // Probe failures are not proof of loss. Preserve any open incident
+            // without starting a new recovery timer or consuming a retry.
+            if !policy.enabled
+                || matches!(
+                    report.state,
+                    State::Matched | State::IoError | State::IoTimeout
+                )
+            {
                 continue;
             }
             let name = &mount.name;
@@ -768,6 +775,8 @@ mod tests {
             State::DeviceMissing,
             State::WrongFilesystem,
             State::Unknown,
+            State::IoError,
+            State::IoTimeout,
         ] {
             report.state = state;
             ctl.verified(&cfg, std::slice::from_ref(&report), &monitor)

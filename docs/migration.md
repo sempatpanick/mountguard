@@ -10,7 +10,7 @@ sudo mountguard -c proposed.toml audit --conflict-unit volume-reconcile.timer --
 
 ## Interpret the result
 
-`audit` reads the mount table, sysfs, udev UUID links, fstab, visible process references and selected systemd properties. It leaves controllers, checkpoints, mounts, workloads and notifications untouched. It never probes raw devices, connects to Docker or opens an application TCP port. Root may be needed for a complete process scan.
+`audit` reads the mount table, sysfs, udev UUID links, fstab, visible process references and selected systemd properties. It also runs configured [direct reads](configuration.md#disk-io-health) and queries Docker when validating unattended drain identities. It leaves controllers, checkpoints, mounts, workloads and notifications untouched. It never probes raw devices or opens an application TCP port. Root may be needed for a complete process scan.
 
 | Exit | Meaning |
 | --- | --- |

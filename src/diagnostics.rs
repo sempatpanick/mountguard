@@ -13,6 +13,8 @@ pub enum State {
     WrongDevice,
     ReadOnly,
     DeviceMissing,
+    IoError,
+    IoTimeout,
     Unknown,
 }
 

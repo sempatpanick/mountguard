@@ -292,6 +292,8 @@ mod tests {
         );
         for state in [
             State::Unknown,
+            State::IoError,
+            State::IoTimeout,
             State::WrongDevice,
             State::WrongFilesystem,
             State::ReadOnly,

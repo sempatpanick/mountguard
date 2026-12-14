@@ -190,6 +190,32 @@ mod tests {
     }
 
     #[test]
+    fn repeated_io_failures_share_one_incident_until_a_verified_read() {
+        let mut tracker = Tracker::default();
+        let start = Instant::now();
+        let mut sample = Ok(vec![report("disk", State::Matched)]);
+        tracker.transitions(&sample, start);
+        for i in 0..10_000 {
+            let now = start + Duration::from_secs(i * 5);
+            for state in [State::IoTimeout, State::IoError, State::Missing] {
+                sample.as_mut().unwrap()[0].state = state;
+                assert_eq!(tracker.transitions(&sample, now).len(), 1);
+                assert!(tracker.transitions(&sample, now).is_empty());
+            }
+            sample.as_mut().unwrap()[0].state = State::Matched;
+            let ended = tracker.transitions(&sample, now + Duration::from_secs(4));
+            assert!(matches!(
+                ended.as_slice(),
+                [Kind::Mount {
+                    downtime_seconds: Some(4),
+                    ..
+                }]
+            ));
+            assert_eq!(tracker.mounts.len(), 1);
+        }
+    }
+
+    #[test]
     fn tracks_independent_incidents_across_inspection_gaps() {
         let mut tracker = Tracker::default();
         let start = Instant::now();

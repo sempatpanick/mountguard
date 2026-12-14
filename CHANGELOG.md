@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0 — 2026-12-14
+
+- Enable optional Linux disk checks per volume with [`io_timeout_secs`](docs/configuration.md#disk-io-health). A supervised process reads and verifies a 4 KiB marker with direct I/O. Existing configurations continue to check metadata only.
+- Report `io_error` and `io_timeout` in diagnostics, watch history and Discord. Block workload starts until the configured read succeeds. A failed probe alone cannot initiate recovery or authorize termination.
+- Add ext4 and XFS recovery cycles, a suspended device test, an interrupted runtime fixture, Docker data checks across remounts and a [USB acceptance procedure](CONTRIBUTING.md#recovery-and-stability-tests).
+
 ## 0.13.0 — 2026-12-14
 
 - Add opt-in unattended Docker cleanup for one configured volume and a resumable systemd group. The watcher requires matching `auto_drain` and `--auto-drain` settings, full container IDs and persistent recovery state.

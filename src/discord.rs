@@ -146,6 +146,8 @@ fn payload(event: &Event<'_>) -> Option<String> {
                 State::Matched => ("Mount recovered", GREEN),
                 State::Missing => ("Mount missing", RED),
                 State::DeviceMissing => ("Block device missing", RED),
+                State::IoError => ("Disk read probe failed", RED),
+                State::IoTimeout => ("Disk read probe timed out", RED),
                 State::WrongFilesystem => ("Filesystem mismatch", RED),
                 State::WrongDevice => ("UUID points to a different device", RED),
                 State::ReadOnly => ("Filesystem is read-only", AMBER),
@@ -302,6 +304,8 @@ mod tests {
             State::WrongDevice,
             State::ReadOnly,
             State::DeviceMissing,
+            State::IoError,
+            State::IoTimeout,
             State::Unknown,
         ] {
             let message = render(state, None).unwrap();
