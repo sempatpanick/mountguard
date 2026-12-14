@@ -46,14 +46,27 @@ impl Inventory {
     }
 }
 
+pub fn run(backend: Backend, args: &[&str]) -> Result<String, String> {
+    run_with_timeout(backend, args, 30)
+}
+
+pub fn resume_systemd_group(target: &str, services: &[String]) -> Result<(), String> {
+    let mut args = vec!["start", "--", target];
+    args.extend(services.iter().map(String::as_str));
+    // Restoring a full Docker inventory can take over a minute. Leave time
+    // to check for another loss within the 180s interrupted-start window.
+    run_with_timeout(Backend::Systemd, &args, 120).map(|_| ())
+}
+
 // Use only the local daemon and system manager. Never inherit a Docker
 // context, remote system bus address, pager or user-supplied command line.
-pub fn run(backend: Backend, args: &[&str]) -> Result<String, String> {
+fn run_with_timeout(backend: Backend, args: &[&str], seconds: u64) -> Result<String, String> {
     let mut cmd = Command::new("/usr/bin/timeout");
     cmd.env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("LC_ALL", "C")
-        .args(["--kill-after=2", "30"]);
+        .arg("--kill-after=2")
+        .arg(seconds.to_string());
     let tool = match backend {
         Backend::Docker => {
             cmd.args(["/usr/bin/docker", "--host", "unix:///var/run/docker.sock"]);
@@ -73,6 +86,9 @@ pub fn run(backend: Backend, args: &[&str]) -> Result<String, String> {
         .args(args)
         .output()
         .map_err(|_| "cannot execute /usr/bin/timeout")?;
+    if out.status.code() == Some(124) {
+        return Err(format!("{tool} {} timed out after {seconds}s", args[0]));
+    }
     if !out.status.success() {
         return Err(format!("{tool} {} failed ({})", args[0], out.status));
     }

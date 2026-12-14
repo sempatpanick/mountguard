@@ -434,13 +434,11 @@ fn change(
             target.backend,
             &[action, "--timeout", "-1", "--", &current.id],
         )?;
+    } else if start && target.resume_after_loss {
+        *starting = stopped_id.and_then(|id| id.parse().ok());
+        crate::discovery::resume_systemd_group(&current.id, &target.resume_services)?;
     } else {
-        let mut args = vec![action, "--", current.id.as_str()];
-        if start && target.resume_after_loss {
-            args.extend(target.resume_services.iter().map(String::as_str));
-            *starting = stopped_id.and_then(|id| id.parse().ok());
-        }
-        run(target.backend, &args)?;
+        run(target.backend, &[action, "--", &current.id])?;
     }
     let after = inspect(target)?;
     if after.id != current.id || after.running != start {

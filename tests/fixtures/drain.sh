@@ -84,6 +84,7 @@ case "$*" in
             exit 1
         fi
         if test -f crashed; then rm crashed; fi
+        if test -f slow-start; then sleep 62; fi
         echo started >>actions
         echo active >status ;;
     *) exit 4 ;;
@@ -173,7 +174,7 @@ drain --record
 if drain --apply; then exit 1; fi
 kill -0 "$init"
 wait_log() {
-    for _ in $(seq 1 500); do
+    for _ in $(seq 1 "${2:-500}"); do
         if grep -q "$1" journal; then return; fi
         kill -0 "$watcher" || break
         sleep 0.1
@@ -309,11 +310,17 @@ if test -n "${spare:-}"; then
     umount data
     umount /sys/dev/block
 else
+    # A large workload group can take over a minute to activate.
+    touch slow-start
     umount data
     umount /sys/dev/block
 fi
-wait_log 'target: started'
+wait_log 'target: started' 900
 test "$(cat actions)" = started
+if test -f slow-start; then
+    if grep -Eq 'action failed|systemctl start timed out' journal; then exit 1; fi
+    echo 'Slow systemd recovery start completed once after 62 seconds'
+fi
 if test -n "${spare:-}"; then
     test -f interrupted
     test "$(grep -c 'observed systemd stop' journal)" = 2

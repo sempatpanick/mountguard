@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.1 — 2026-12-14
+
+- Wait up to 120 seconds for systemd to restart a workload group after storage loss. This prevents premature failure reports when large Docker installations take more than 30 seconds to start.
+- Report the command and elapsed limit on a client timeout. Other service commands keep their 30-second limit.
+- Test a 62-second group start on disposable ext4 storage and verify a single successful restart.
+
 ## 1.3.0 — 2026-12-14
 
 - Add [`wait_for_reconnect`](docs/docker-drain.md#waiting-for-ssd-power-to-return) for persistent Docker recovery. After verified workload shutdown, the watcher can wait for an absent SSD across same-boot watcher restarts.
