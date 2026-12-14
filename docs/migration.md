@@ -131,7 +131,7 @@ After reboot the runtime entry, generated masks and runtime controller disappear
 
 Use `wait_for_release = true` under `[mounts.recovery]` when the host is responsible for removing the old mount. Set `escalate_after_secs` to a finite deadline and leave `cleanup_stale` off. These settings are mutually exclusive. Check [mount propagation](https://man7.org/linux/man-pages/man7/mount_namespaces.7.html) across all affected namespaces before enabling any mount operation.
 
-1. While a stale mount remains, the controller waits for host teardown. It never changes propagation, isolates the root mount, detaches a busy volume or signals a process. If the host cannot complete teardown, the deadline pauses automatic attempts for operator review.
+1. While a stale mount remains, the controller waits for host teardown. It never changes propagation, isolates the root mount or detaches a busy volume. Only an explicitly authorized [Docker drain](docker-drain.md) may signal surviving tasks. If the host cannot complete teardown, the deadline pauses automatic attempts for operator review.
 2. After the path disappears, the controller checks for remaining aliases to the previously observed device, nested mounts, dependent groups that have not stopped, old references and incomplete process scans. A controller that starts with a missing mount may lack the previous device number. Keep the state directory on independent storage.
 3. Only after release can [ordinary recovery](recovery.md) probe and mount the returning volume. The release checks run again before mounting. A new mount under a shared parent can propagate to peers. Confirm that this is intended. Direct stale cleanup still refuses shared topology.
 
@@ -173,7 +173,7 @@ After verified loss and return, MountGuard includes the named services in the sa
 
 An inactive service may still have child processes. The release checks require no outstanding job, main PID, control PID or reported cgroup for each service member. Review `KillMode=process` and `KillMode=none` on the host. The optional [worker drop-in](../packaging/systemd/90-mountguard-drain.conf) asks systemd to deliver SIGTERM to the service cgroup without a final forced kill. Only test it on a dedicated service after reviewing all its children, timeouts and stop commands. See [systemd.kill](https://www.freedesktop.org/software/systemd/man/latest/systemd.kill.html).
 
-Do not apply this example globally or to a shared runtime. Container scopes may live outside the service cgroup. Test the runtime's graceful stop procedure, shim exit, private mount release and data integrity on a replica. If cleanup hangs or fails, leave control paused and investigate. The watcher never signals tasks directly. For previously recorded Docker containers see [manual drain](docker-drain.md).
+Do not apply this example globally or to a shared runtime. Container scopes may live outside the service cgroup. Test the runtime's graceful stop procedure, shim exit, private mount release and data integrity on a replica. If cleanup hangs or fails, leave control paused and investigate. For supported Docker systems, review [manual and unattended drain](docker-drain.md) separately. Only the matching unattended policy and watcher flag grant the watcher permission to signal processes.
 
 ### Failed cleanup
 

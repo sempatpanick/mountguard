@@ -411,6 +411,16 @@ pub struct Controller {
 }
 
 impl Controller {
+    pub fn stop_recorded(&self, group: &Service) -> bool {
+        self.stopped.contains_key(&group.label())
+    }
+
+    pub fn witnessed(&self, group: &Service, mount: &str) -> Option<u64> {
+        self.evidence
+            .witnessed(group, mount)
+            .or_else(|| self.stopped.get(&group.label())?.parse().ok())
+    }
+
     pub fn new(store: Option<crate::state::Store>) -> Result<Self, String> {
         let mut ctl = Self::default();
         if let Some(store) = store {

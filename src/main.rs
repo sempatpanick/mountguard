@@ -133,6 +133,10 @@ enum Command {
         /// Permit normal unmount only for specifically enabled stale targets
         #[arg(long, requires = "recover")]
         cleanup_stale: bool,
+        /// Authorize unattended Docker drain with the matching mount policy
+        #[cfg(target_os = "linux")]
+        #[arg(long, value_enum, requires_all = ["recover", "manage_services", "state_dir"])]
+        auto_drain: Option<config::DrainMode>,
         /// Existing private root-owned directory for persistent controller state
         #[arg(long, conflicts_with = "dry_run")]
         state_dir: Option<PathBuf>,
@@ -294,6 +298,7 @@ fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
         recover,
         state_dir,
         cleanup_stale,
+        auto_drain,
     } = &cli.command
     {
         if *manage_services && !config.services.iter().any(|s| s.manage) {
@@ -339,6 +344,9 @@ fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
             protection::Controller::new(store.clone().filter(|_| *manage_services))?;
         let mut recovery =
             recovery::Controller::new(config, store.filter(|_| *recover), *cleanup_stale)?;
+        if let Some(mode) = auto_drain {
+            recovery.enable_drain(config, *mode)?;
+        }
         let mut verifier = protection::Verifier::default();
         let mut ready = true;
         let mut dependencies = discovery::Inventory::default();
@@ -398,7 +406,7 @@ fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
                     ready = verifier.update(config, reports, &events);
                 }
                 if *recover || *dry_run {
-                    recovery.update(config, sample, phase, *dry_run, &events)
+                    recovery.update(config, sample, phase, *dry_run, &events, &controller)
                 } else {
                     Ok(watch::Schedule::default())
                 }

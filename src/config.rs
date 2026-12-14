@@ -66,6 +66,13 @@ pub struct Mount {
     pub recovery: Recovery,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum DrainMode {
+    Term,
+    Force,
+}
+
 #[derive(Debug, Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Recovery {
@@ -78,6 +85,8 @@ pub struct Recovery {
     pub check_orphans: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub drain_containers: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_drain: Option<DrainMode>,
     pub escalate_after_secs: Option<u64>,
     pub max_attempts: u32,
     pub initial_delay_secs: u64,
@@ -93,6 +102,7 @@ impl Default for Recovery {
             check_namespaces: false,
             check_orphans: false,
             drain_containers: Vec::new(),
+            auto_drain: None,
             escalate_after_secs: None,
             max_attempts: 3,
             initial_delay_secs: 5,
@@ -357,8 +367,18 @@ impl Config {
             }
         }
         let mut containers = HashSet::new();
+        let mut automatic = false;
         for mount in &config.mounts {
             let policy = &mount.recovery;
+            if policy.auto_drain.is_some() {
+                if automatic
+                    || policy.drain_containers.is_empty()
+                    || policy.escalate_after_secs.is_none_or(|s| s < 60)
+                {
+                    return Err("auto_drain requires one selected volume, explicit drain_containers and at least 60 seconds before pause".into());
+                }
+                automatic = true;
+            }
             for id in &policy.drain_containers {
                 if id.len() != 64
                     || !id
@@ -432,6 +452,34 @@ mod tests {
                 "\"docker.service\", \"docker.socket\", \"containerd.service\"",
             );
         let parsed = Config::parse(&input).unwrap();
+        assert_eq!(parsed.mounts[0].recovery.auto_drain, None);
+        let automatic = input.replace(
+            "drain_containers =",
+            "auto_drain = 'term'\ndrain_containers =",
+        );
+        assert_eq!(
+            Config::parse(&automatic).unwrap().mounts[0]
+                .recovery
+                .auto_drain,
+            Some(DrainMode::Term)
+        );
+        assert_eq!(
+            Config::parse(&automatic.replace("'term'", "'force'"))
+                .unwrap()
+                .mounts[0]
+                .recovery
+                .auto_drain,
+            Some(DrainMode::Force)
+        );
+        for invalid in [
+            automatic.replace("'term'", "true"),
+            automatic.replace(&format!("'{id}'"), ""),
+            automatic.replace("escalate_after_secs = 180", "escalate_after_secs = 59"),
+            automatic.replace("escalate_after_secs = 180", ""),
+            automatic.replace("wait_for_release = true", "wait_for_release = false"),
+        ] {
+            assert!(Config::parse(&invalid).is_err(), "{invalid}");
+        }
         assert_eq!(
             parsed.mounts[0].recovery.drain_containers,
             std::slice::from_ref(&id)

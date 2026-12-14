@@ -141,6 +141,15 @@ fn active_group(target: &Service) -> Result<u64, String> {
 pub struct Evidence(HashMap<String, Witness>);
 
 impl Evidence {
+    pub fn witnessed(&self, target: &Service, mount: &str) -> Option<u64> {
+        let prior = self.0.get(&target.label())?;
+        prior
+            .stopping
+            .as_ref()
+            .is_none_or(|m| m == mount)
+            .then_some(prior.stamp)
+    }
+
     pub fn clear(&mut self) {
         self.0.clear()
     }

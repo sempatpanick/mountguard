@@ -5,6 +5,25 @@ const SAMPLE: &str = "examples/mountguard.toml";
 
 #[cfg(target_os = "linux")]
 #[test]
+fn automatic_drain_requires_all_live_controls() {
+    for missing in ["--recover", "--manage-services", "--state-dir"] {
+        let mut args = vec!["watch", "--auto-drain", "term"];
+        for flag in ["--recover", "--manage-services", "--state-dir"] {
+            if flag != missing {
+                args.push(flag);
+                if flag == "--state-dir" {
+                    args.push("/nonexistent");
+                }
+            }
+        }
+        let output = run(&args, 2);
+        assert!(String::from_utf8_lossy(&output.stderr).contains(missing));
+    }
+    run(&["watch", "--auto-drain", "force", "--dry-run"], 2);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn manual_drain_has_no_implicit_authority() {
     let id = "f".repeat(64);
     let args = ["-c", SAMPLE, "drain", "--container", &id, "--json"];

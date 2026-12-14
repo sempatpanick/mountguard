@@ -118,6 +118,8 @@ On busy hosts, check the full reference counts and permission errors alongside t
 
 Use [advanced recovery](docs/advanced-recovery.md) to persist retry limits, set a manual intervention deadline, check for Docker leftovers, or manage a dedicated systemd target. The [example policy](examples/workloads.toml) uses a generic archive volume. Confirm the application separately with `mountguard health`.
 
+If Docker leaves processes behind after device loss, [unattended Docker drain](docs/docker-drain.md#unattended-recovery) can terminate explicitly authorized leftovers before remount and restart. It is disabled by default. Both graceful and forced termination can lose writes. Test with disposable storage before granting this authority.
+
 ## Development
 
 See the [configuration reference](docs/configuration.md), [architecture](docs/architecture.md), [contributing guide](CONTRIBUTING.md) and [security policy](SECURITY.md).

@@ -1,6 +1,6 @@
-# Manual Docker drain after storage loss
+# Docker drain after storage loss
 
-The recovery watcher waits for old mounts, processes and systemd groups to release storage. If they remain, leave automatic recovery paused. The operator-only Linux command `drain` can request termination of **one previously recorded container** and its orphaned shim. Neither the watcher, the `orphans` report nor the socket inspector can invoke this procedure. There is no automatic escalation.
+The recovery watcher normally waits for old mounts, processes and systemd groups to release storage. Linux supports two explicit ways to terminate verified leftovers. The manual `drain` command handles one previously recorded container at a time. An optional watcher mode handles a configured list without operator intervention. The default watcher, the `orphans` report and the socket inspector cannot signal workloads.
 
 **Risk of data loss.** Terminating a PID namespace init also ends the processes in that namespace. An application can lose in-flight writes even on SIGTERM. Prefer the runtime's ordinary shutdown while available. Test with a verified independent backup and console access on disposable hardware before enabling this policy.
 
@@ -36,6 +36,26 @@ resume_after_loss = true
 ```
 
 Include every real member, companion and dependency. An allowlist changes the policy used for checkpoint validation. Review existing state before rollout. A service-control watcher using this option also takes the root recovery lock.
+
+## Unattended recovery
+
+1. In the recovery table above, add `auto_drain = "term"` for SIGTERM only. Only one volume may opt in. Include all containers that might survive shutdown. Every listed container must be running when arming. Set `escalate_after_secs` to at least 60 and allow enough time for systemd shutdown, cleanup and storage return. This is the deadline to pause recovery.
+2. Run `mountguard -c "$cfg" audit` on the healthy host as root. Check the full list together and review other findings, especially competing controllers. The audit drops its process handles immediately. It cannot authorize later cleanup.
+3. On a disposable replica, use the [optional recovery service drop-in](../packaging/systemd/85-mountguard-auto-drain.conf) in place of the manage-only drop-in. It adds process inspection and signal privileges to the recovery service. Keep these privileges away from the inspector and normal monitor. Use a private state directory on independent storage. The equivalent watcher invocation is shown below.
+
+```sh
+mountguard -c "$cfg" watch --recover --manage-services --auto-drain term \
+  --state-dir /var/lib/mountguard-recovery
+```
+
+4. Look for `automatic drain armed` after startup and after each recovery. The watcher checks the whole list while healthy and holds pidfds for each init and shim. A watcher restart during an outage loses this authority. A changed ID requires a policy update. A missing flag keeps cleanup manual. A conflicting mode fails startup.
+5. Test device removal and early return, a deliberate service stop, and a surviving task. Inspect the systemd journal, recovered volume identity, application data and health. An unlisted residual container, ambiguous identity, missing activation evidence or unconfirmed device loss prevents automatic signaling. No storage is forcibly detached. An expired incident stays paused across watcher restarts.
+
+For workloads approved for forced termination, change **both** settings to `force`. After confirmed device loss and runtime shutdown, the watcher sends SIGTERM to each verified init before considering its shim. It waits at least ten seconds per process and rechecks identity and loss before SIGKILL. Each signal is issued at most once per process. Only after the group stops and existing storage release checks pass can normal remount and verified restart proceed. The device must return before the deadline for unattended recovery.
+
+To revoke authority, stop the recovery watcher in a healthy maintenance window, remove the optional drop-in and configuration setting, reload systemd and review checkpoint compatibility before restarting. Do not run two controllers together.
+
+## Manual recovery
 
 Set `id` to one reviewed full ID. Set `cfg` to the approved file. The example uses a separate private directory outside the monitored filesystem. Run the checks in a root shell.
 

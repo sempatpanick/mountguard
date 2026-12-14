@@ -32,11 +32,35 @@ pub fn run(config: &Config, conflicts: &[String], json: bool) -> Result<u8, Stri
     };
     for (m, r) in config.mounts.iter().zip(&reports) {
         let policy = &m.recovery;
+        if policy.auto_drain.is_some() {
+            match crate::drain::automatic::preflight(config, m) {
+                Ok(()) => add(
+                    "review",
+                    &m.name,
+                    "automatic drain identities verified together, no signal authority retained",
+                ),
+                Err(e) => add(
+                    "blocker",
+                    &m.name,
+                    &format!("cannot verify automatic drain identities ({e})"),
+                ),
+            }
+        }
         if !policy.drain_containers.is_empty() {
             add(
                 "review",
                 &m.name,
-                "manual Docker drain enabled, verify each healthy identity with drain --check and record it before a loss",
+                match policy.auto_drain {
+                    Some(crate::config::DrainMode::Force) => {
+                        "automatic Docker drain requires watch --auto-drain force, may send SIGKILL after ten seconds, verify all identities and arming"
+                    }
+                    Some(crate::config::DrainMode::Term) => {
+                        "automatic Docker drain requires watch --auto-drain term, verify all identities and arming"
+                    }
+                    None => {
+                        "manual Docker drain enabled, verify each healthy identity with drain --check and record it before a loss"
+                    }
+                },
             );
         }
         if !policy.enabled {

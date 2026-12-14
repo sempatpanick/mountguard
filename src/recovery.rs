@@ -41,6 +41,7 @@ pub struct Controller {
     store: Option<Store>,
     saved: HashMap<String, Saved>,
     cleanup: bool,
+    automatic: Option<crate::drain::automatic::Automatic>,
 }
 
 #[derive(Default)]
@@ -112,7 +113,7 @@ struct Saved {
     previous_device: Option<String>,
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -120,6 +121,15 @@ fn now_secs() -> u64 {
 }
 
 impl Controller {
+    pub fn enable_drain(
+        &mut self,
+        config: &Config,
+        mode: crate::config::DrainMode,
+    ) -> Result<(), String> {
+        self.automatic = Some(crate::drain::automatic::Automatic::new(config, mode)?);
+        Ok(())
+    }
+
     pub fn new(config: &Config, store: Option<Store>, cleanup: bool) -> Result<Self, String> {
         let mut ctl = Self {
             store,
@@ -172,12 +182,19 @@ impl Controller {
         phase: Phase,
         dry: bool,
         events: &Monitor<'_>,
+        services: &crate::protection::Controller,
     ) -> Result<Schedule, String> {
         let mut schedule = Schedule::default();
         let Ok(reports) = sample else {
+            if let Some(auto) = &mut self.automatic {
+                auto.clear();
+            }
             return Ok(schedule);
         };
         self.verified(config, reports, events)?;
+        if !dry && let Some(auto) = &mut self.automatic {
+            auto.observe(config, reports, services, events);
+        }
         if matches!(phase, Phase::Verify) {
             return Ok(schedule);
         }
@@ -218,6 +235,22 @@ impl Controller {
                 continue;
             }
             if incident.attempts >= policy.max_attempts {
+                continue;
+            }
+            if !dry
+                && matches!(report.state, State::Missing | State::DeviceMissing)
+                && let Some(auto) = &mut self.automatic
+                && let Some(limit) = policy.escalate_after_secs
+                && auto.waiting(
+                    config,
+                    mount,
+                    services,
+                    saved.previous_device.as_deref(),
+                    saved.since.saturating_add(limit),
+                    events,
+                )
+            {
+                sooner(&mut schedule, Duration::from_secs(1));
                 continue;
             }
             if policy.wait_for_release && report.state == State::DeviceMissing {
@@ -725,6 +758,7 @@ mod tests {
             Phase::Inspect,
             false,
             &monitor,
+            &crate::protection::Controller::default(),
         )
         .unwrap();
         for state in [

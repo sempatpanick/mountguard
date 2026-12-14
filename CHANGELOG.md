@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.0 — 2026-12-14
+
+- Add opt-in unattended Docker cleanup for one configured volume and a resumable systemd group. The watcher requires matching `auto_drain` and `--auto-drain` settings, full container IDs and persistent recovery state.
+- Pin healthy init and shim identities in memory. Check device loss, runtime shutdown, ownership and remaining processes before signaling. Only `force` can escalate after a ten-second grace period per process.
+- Check the complete healthy allowlist during `audit`. Preserve manual drain and existing watcher defaults. Read the [risks and rollout procedure](docs/docker-drain.md) before enabling this option.
+
 ## 0.12.0 — 2026-12-14
 
 - Add an operator-only Linux `drain` command for explicitly listed Docker containers. Verify healthy scope, mount and shim evidence before recording it in a protected directory.

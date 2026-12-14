@@ -1,4 +1,5 @@
-//! Operator-only cleanup. Never reachable from the watcher or socket helper.
+//! Docker identity checks shared by manual and opt-in automatic cleanup.
+pub mod automatic;
 use crate::{
     config::{Backend, Config, DOCKER_UNITS, Mount, Service},
     diagnostics::State,
@@ -219,6 +220,17 @@ fn units(group: &Service, running: bool) -> Result<Vec<u64>, String> {
 }
 
 fn record(config: &Config, mount: &Mount, group: &Service, id: &str) -> Result<Witness, String> {
+    record_batch(config, mount, group, &[id.to_owned()])?
+        .pop()
+        .ok_or("missing container".into())
+}
+
+fn record_batch(
+    config: &Config,
+    mount: &Mount,
+    group: &Service,
+    ids: &[String],
+) -> Result<Vec<Witness>, String> {
     let healthy = || {
         let reports = crate::snapshot(config)?;
         if reports
@@ -246,39 +258,48 @@ fn record(config: &Config, mount: &Mount, group: &Service, id: &str) -> Result<W
         return Err("drain requires Docker live restore to be off".into());
     }
     let inspect = || {
-        discovery::run(
-            Backend::Docker,
-            &[
-                "inspect",
-                "--type",
-                "container",
-                "--format",
-                "{{.Id}} {{.State.Status}} {{.State.Pid}}",
-                "--",
-                id,
-            ],
-        )
+        let mut args = vec![
+            "inspect",
+            "--type",
+            "container",
+            "--format",
+            "{{.Id}} {{.State.Status}} {{.State.Pid}}",
+            "--",
+        ];
+        args.extend(ids.iter().map(String::as_str));
+        discovery::run(Backend::Docker, &args)
     };
-    let row = inspect()?;
+    let rows = inspect()?;
+    if rows.lines().count() != ids.len() {
+        return Err("incomplete Docker inventory".into());
+    }
+    let mut witnesses = Vec::with_capacity(ids.len());
+    for (row, id) in rows.lines().zip(ids) {
+        witnesses.push(identity(row, id, &device, &activations)?);
+    }
+    if inspect()? != rows || units(group, true)? != activations || healthy()? != device {
+        return Err("workload changed during recording".into());
+    }
+    Ok(witnesses)
+}
+
+fn identity(row: &str, id: &str, device: &str, activations: &[u64]) -> Result<Witness, String> {
     let parts: Vec<_> = row.split_whitespace().collect();
     if parts.len() != 3 || parts[0] != id || parts[1] != "running" {
         return Err("expected the exact running Docker ID".into());
     }
     let pid = parts[2].parse().map_err(|_| "invalid Docker init PID")?;
     let (init, parent) = process(pid)?;
-    verify_init(&init, id, &device)?;
+    verify_init(&init, id, device)?;
     let (shim, _) = process(parent)?;
     let executable = verify_shim(&shim, id)?;
-    if inspect()? != row || units(group, true)? != activations || healthy()? != device {
-        return Err("workload changed during recording".into());
-    }
     pin(init.pid)?;
     pin(shim.pid)?;
     Ok(Witness {
         boot: read("/proc/sys/kernel/random/boot_id")?,
         id: id.into(),
-        device,
-        activations,
+        device: device.to_owned(),
+        activations: activations.to_vec(),
         init,
         shim,
         executable,
@@ -302,6 +323,13 @@ impl Incident<'_> {
             return Err("boot or workload activation changed".into());
         }
         let reports = crate::snapshot(self.config)?;
+        if reports.iter().any(|r| {
+            r.name != self.mount.name
+                && self.group.mounts.iter().any(|m| m == r.name)
+                && r.state != State::Matched
+        }) {
+            return Err("another group mount is unhealthy".into());
+        }
         let r = reports
             .iter()
             .find(|r| r.name == self.mount.name)
@@ -323,9 +351,12 @@ impl Incident<'_> {
     // Always drain the private namespace init first. Its exit lets the kernel
     // reap the other namespace members and lets the shim exit on its own.
     fn next(&self) -> Result<Option<&Process>, String> {
-        let w = self.saved;
         let mut tasks = orphans::tasks().map_err(|e| e.to_string())?;
-        let f = tasks.remove(&w.id).unwrap_or_default();
+        self.validate(tasks.remove(&self.saved.id).unwrap_or_default())
+    }
+
+    fn validate(&self, f: orphans::Finding) -> Result<Option<&Process>, String> {
+        let w = self.saved;
         // Absence in a procfs inventory alone is insufficient. The recorded
         // task may have moved or become invisible to the classifier.
         let present = |pid| {

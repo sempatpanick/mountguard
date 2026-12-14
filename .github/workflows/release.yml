@@ -71,6 +71,8 @@ jobs:
           test -f packaging/systemd/mountguard-inspector@.service
           test -f packaging/systemd/70-mountguard-inspector.conf
           test -f packaging/systemd/80-mountguard-manage.conf
+          test -f packaging/systemd/85-mountguard-auto-drain.conf
+          ./mountguard watch --help | grep -q -- '--auto-drain'
           test -f docs/recovery.md
           test -f packaging/systemd/mountguard-discover.service
           test -f packaging/systemd/mountguard-discover.timer
