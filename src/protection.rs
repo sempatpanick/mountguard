@@ -188,10 +188,9 @@ pub(crate) fn loss_exit(member: &str, fields: &HashMap<&str, &str>, stamp: u64) 
             (Some("signal"), Some("2"), Some("7")) | (Some("core-dump"), Some("3"), Some("7")) => {
                 true
             }
-            (Some("exit-code"), Some("1"), Some("1")) => {
+            (Some("exit-code"), Some("1"), Some("1" | "2")) => {
                 matches!(member, "docker.service" | "containerd.service")
             }
-            (Some("exit-code"), Some("1"), Some("2")) => member == "containerd.service",
             _ => false,
         }
 }
@@ -714,6 +713,9 @@ mod tests {
         assert!(loss_failure("docker.service", &fields, 42));
         fields.insert("ExecMainStatus", "2");
         assert!(loss_failure("containerd.service", &fields, 42));
+        assert!(loss_failure("docker.service", &fields, 42));
+        assert!(!loss_failure("worker.service", &fields, 42));
+        fields.insert("ExecMainStatus", "3");
         assert!(!loss_failure("docker.service", &fields, 42));
         fields.insert("ExecMainStatus", "1");
         assert!(!loss_failure("worker.service", &fields, 42));

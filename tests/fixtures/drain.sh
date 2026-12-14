@@ -56,7 +56,7 @@ case "$*" in
             echo SubState=failed
             echo Result=exit-code
             echo ExecMainCode=1
-            if test "$unit" = docker.service; then echo ExecMainStatus=1; else echo ExecMainStatus=2; fi
+            echo ExecMainStatus=2
             echo "ExecMainExitTimestampMonotonic=$(cat invocation)"
         else
             echo "ActiveState=$(cat status)"
