@@ -15,6 +15,9 @@ check_namespaces = true
 cleanup_overlays = true
 auto_drain = "term"
 persist_drain = true
+# Dedicated hosts only. Enroll all running containers on healthy storage
+# and follow matching start/stop service links. See docs/docker-drain.md.
+# follow_workloads = true
 # Allow a long power outage after verified shutdown, before the first attempt.
 # wait_for_reconnect = true
 escalate_after_secs = 600

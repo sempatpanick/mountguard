@@ -135,6 +135,8 @@ If Docker leaves processes behind after device loss, [unattended Docker drain](d
 
 For a watcher that can restart while the disk is missing, see [persistent Docker recovery](docs/docker-drain.md#restart-during-a-storage-outage) and the [example policy](examples/persistent-drain.toml). Automatic drain pauses remounts and managed starts after three distinct losses in ten minutes. Investigate the storage connection before clearing that pause.
 
+On a dedicated Docker host, [follow workload changes](docs/docker-drain.md#follow-workload-changes) to recheck recreated containers and changes to the systemd target automatically. Fixed membership remains the default.
+
 ## Development
 
 See the [configuration reference](docs/configuration.md), [architecture](docs/architecture.md), [contributing guide](CONTRIBUTING.md) and [security policy](SECURITY.md).

@@ -42,6 +42,8 @@ mod state;
 mod trial;
 #[cfg(any(target_os = "linux", test))]
 mod watch;
+#[cfg(target_os = "linux")]
+mod workloads;
 
 use clap::{Parser, Subcommand};
 use config::Config;
@@ -315,6 +317,15 @@ fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
     if let Command::Drain(options) = &cli.command {
         return drain::run(config, options, cli.json);
     }
+    let resolved;
+    let config = if matches!(cli.command, Command::Audit { .. } | Command::Health)
+        && workloads::tracked(config).is_some()
+    {
+        resolved = workloads::discover(config, &snapshot(config)?)?;
+        &resolved
+    } else {
+        config
+    };
     if let Command::Audit { conflicts } = &cli.command {
         return audit::run(config, conflicts, cli.json);
     }
@@ -404,8 +415,9 @@ fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
             protection::Controller::new(store.clone().filter(|_| *manage_services))?;
         let mut recovery =
             recovery::Controller::new(config, store.filter(|_| *recover), *cleanup_stale)?;
+        let mut live = config.clone();
         if let Some(mode) = auto_drain {
-            recovery.enable_drain(config, *mode)?;
+            recovery.enable_drain(&mut live, *mode)?;
         }
         let mut verifier = protection::Verifier::default();
         let mut ready = true;
@@ -454,6 +466,10 @@ fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
                 if *manage_services || *recover {
                     ownership::check(config)?;
                 }
+                if let Ok(reports) = sample {
+                    recovery.refresh_workloads(config, &mut live, reports, &controller);
+                }
+                let config = &live;
                 if *manage_services || *dry_run {
                     match sample {
                         Ok(reports) => {

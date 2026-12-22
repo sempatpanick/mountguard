@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.4.0 — 2026-12-22
+
+- Add opt-in `follow_workloads` for dedicated Docker hosts. The watcher can enroll recreated containers and updated systemd service membership on healthy storage, then reuse the verified inventory during a same-boot outage.
+- Check the live inventory in `audit` and `health`. Keep fixed membership as the default and reject changes to required Docker units, sockets and mounts.
+
 ## 1.3.1 — 2026-12-14
 
 - Wait up to 120 seconds for systemd to restart a workload group after storage loss. This prevents premature failure reports when large Docker installations take more than 30 seconds to start.

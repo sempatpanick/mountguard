@@ -157,7 +157,7 @@ pub(crate) fn now_secs() -> u64 {
 impl Controller {
     pub fn enable_drain(
         &mut self,
-        config: &Config,
+        config: &mut Config,
         mode: crate::config::DrainMode,
     ) -> Result<(), String> {
         let mut auto = crate::drain::automatic::Automatic::new(config, mode)?;
@@ -174,6 +174,18 @@ impl Controller {
         self.breaker = Some((mount.name.clone(), crate::breaker::Breaker::load(store)?));
         self.automatic = Some(auto);
         Ok(())
+    }
+
+    pub fn refresh_workloads(
+        &mut self,
+        base: &Config,
+        live: &mut Config,
+        reports: &[Report<'_>],
+        services: &crate::protection::Controller,
+    ) {
+        if let Some(auto) = &mut self.automatic {
+            auto.refresh(base, live, reports, services);
+        }
     }
 
     pub fn blocked(&self, name: &str) -> bool {

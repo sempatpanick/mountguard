@@ -13,6 +13,8 @@ pub(super) struct Record {
     pub device: String,
     pub mount_id: u64,
     pub stamp: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    members: Option<Vec<String>>,
     executables: BTreeMap<String, (u64, u64)>,
     pub cohort: Vec<Witness>,
     pub signals: HashMap<i32, i32>,
@@ -69,13 +71,13 @@ pub(super) struct Journal {
 }
 
 impl Journal {
-    pub fn open(store: Store, mount: &Mount) -> Result<Self, String> {
+    pub fn open(store: Store, config: &mut Config, name: &str) -> Result<Self, String> {
         let boot = read("/proc/sys/kernel/random/boot_id")?;
         let saved = store
             .load::<Option<Record>>(FILE)?
             .filter(|r| r.boot == boot);
         if let Some(r) = &saved {
-            r.validate(mount)?;
+            r.restore_config(config, name)?;
         }
         Ok(Self { store, saved })
     }
@@ -86,12 +88,18 @@ impl Journal {
         Ok(())
     }
 
-    pub fn arm(&mut self, mount_id: u64, cohort: &[Witness]) -> Result<(), String> {
+    pub fn arm(
+        &mut self,
+        mount_id: u64,
+        cohort: &[Witness],
+        members: Option<Vec<String>>,
+    ) -> Result<(), String> {
         let first = cohort.first().ok_or("no drain identities")?;
         self.commit(Some(Record {
             boot: first.boot.clone(),
             device: first.device.clone(),
             mount_id,
+            members,
             stamp: *first.activations.last().ok_or("missing activation")?,
             executables: cohort
                 .iter()
@@ -143,6 +151,28 @@ impl Journal {
 }
 
 impl Record {
+    fn restore_config(&self, config: &mut Config, name: &str) -> Result<(), String> {
+        let candidate = match &self.members {
+            Some(members) => crate::workloads::resolve(
+                config,
+                self.executables.keys().cloned().collect(),
+                members.clone(),
+            )?,
+            None if crate::workloads::tracked(config).is_some() => {
+                return Err("missing verified systemd membership".into());
+            }
+            None => config.clone(),
+        };
+        let mount = candidate
+            .mounts
+            .iter()
+            .find(|m| m.name == name)
+            .ok_or("unknown drain volume")?;
+        self.validate(mount)?;
+        *config = candidate;
+        Ok(())
+    }
+
     pub fn settled(&self) -> Result<(), String> {
         if self.pending.is_some() {
             return Err("interrupted signal delivery, inspect manually".into());
@@ -265,6 +295,7 @@ mod tests {
             boot: "boot".into(),
             device: "8:1".into(),
             mount_id: 88,
+            members: None,
             stamp: 200,
             executables: BTreeMap::from([(id.clone(), (1, 2))]),
             cohort: vec![witness],
@@ -289,6 +320,20 @@ mod tests {
             }
             assert!(invalid.validate(mount).is_err());
         }
+        let mut policy =
+            Config::parse(include_str!("../../examples/persistent-drain.toml")).unwrap();
+        policy.mounts[0].recovery.follow_workloads = true;
+        assert!(record.restore_config(&mut policy, "data").is_err());
+        let mut tracked = record.clone();
+        let mut members = policy.services[0].members.clone();
+        members.push("updated.service".to_string());
+        tracked.members = Some(members.clone());
+        tracked.restore_config(&mut policy, "data").unwrap();
+        assert_eq!(policy.services[0].members, members);
+        assert_eq!(policy.mounts[0].recovery.drain_containers, [id]);
+        tracked.members.as_mut().unwrap().push("new.mount".into());
+        assert!(tracked.restore_config(&mut policy, "data").is_err());
+        assert_eq!(policy.services[0].members, members);
     }
     #[test]
     fn interrupted_start_requires_two_fresh_daemon_invocations_and_a_bounded_window() {

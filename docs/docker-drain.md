@@ -80,6 +80,18 @@ After a same-boot restart, the watcher checks the saved mount, device loss, grou
 
 Before requesting a managed restart, the watcher saves the verified replacement mount and start time. If the disk disappears again before startup finishes, both daemons must have started within that transaction. The watcher has 180 seconds to validate the interrupted start. It can recognize new processes only for previously enrolled IDs with the same trusted shim executable and exact runtime layout. A surviving init must have the recorded device mounted and belong to a private PID namespace. An empty scope may leave just its verified shim. An ordinary startup error alone cannot authorize cleanup. Once the group and full container inventory are healthy, the watcher records the new identities automatically.
 
+## Follow workload changes
+
+Use `follow_workloads = true` in `[mounts.recovery]` only when the entire local Docker engine belongs to the dedicated recovery group. This opt-in requires persistent drain, a Docker root at `<mount>/docker`, and the usual watcher flags. Keep a valid starting list of IDs and members. Enabling it changes the checkpoint policy. Review existing state and resolve any pending incidents before switching.
+
+**This authorizes automatic drain for all running containers that pass verification, including new containers.** Anyone who can change this Docker engine or the systemd target can affect the next inventory. Keep fixed membership on shared hosts. The manual drain command still uses the configured IDs.
+
+On healthy polls the watcher compares full local Docker IDs and the target's service membership. A service must appear in both the start dependencies and the stop group. Changes to sockets or mounts, removal of Docker or containerd, empty inventories and conflicting units are refused. New services receive no failure exceptions. All members must be active to arm. A service restart can temporarily disarm cleanup.
+
+After a change the watcher verifies the complete group, direct device mounts, private PID namespaces, shims and live process handles again. It records verified members and container identities together in `automatic-drain.json`. The TOML stays unchanged. During loss the controller uses the last verified inventory, including after a same-boot restart. It never learns new tasks or changes the stop group during an outage. A loss during deployment can still require manual recovery.
+
+Run `mountguard -c "$cfg" audit` on healthy storage to test enrollment. Check the recovery journal for `automatic drain armed` after deployment. If enrollment fails, inspect the service links, Docker root, membership and the reported verification error.
+
 ## Waiting for SSD power to return
 
 The default incident deadline includes time spent without a device. For a dedicated volume with `persist_drain = true`, set `wait_for_reconnect = true` in `[mounts.recovery]` to allow a long outage. Use the same watcher flags as for persistent drain. This changes the checkpoint policy. Upgrade only with reviewed state and a healthy baseline.

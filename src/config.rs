@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use std::collections::HashSet;
 
-#[derive(Debug, Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -20,7 +20,7 @@ pub enum Backend {
     Systemd,
 }
 
-#[derive(Debug, Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Service {
     pub backend: Backend,
@@ -57,7 +57,7 @@ impl Service {
     }
 }
 
-#[derive(Debug, Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Mount {
     pub name: String,
@@ -77,7 +77,7 @@ pub enum DrainMode {
     Force,
 }
 
-#[derive(Debug, Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Recovery {
     pub enabled: bool,
@@ -95,6 +95,8 @@ pub struct Recovery {
     pub auto_drain: Option<DrainMode>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub persist_drain: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub follow_workloads: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub wait_for_reconnect: bool,
     pub escalate_after_secs: Option<u64>,
@@ -115,6 +117,7 @@ impl Default for Recovery {
             drain_containers: Vec::new(),
             auto_drain: None,
             persist_drain: false,
+            follow_workloads: false,
             wait_for_reconnect: false,
             escalate_after_secs: None,
             max_attempts: 3,
@@ -137,8 +140,13 @@ pub fn valid_conflict_unit(name: &str) -> bool {
 
 impl Config {
     pub fn parse(input: &str) -> Result<Self, String> {
-        let mut config: Self =
+        let config: Self =
             toml::from_str(input).map_err(|error: toml::de::Error| error.to_string())?;
+        config.validate()
+    }
+
+    pub fn validate(mut self) -> Result<Self, String> {
+        let config = &mut self;
         if config.mounts.is_empty() {
             return Err("define at least one [[mounts]] entry".into());
         }
@@ -405,6 +413,12 @@ impl Config {
         let mut automatic = false;
         for mount in &config.mounts {
             let policy = &mount.recovery;
+            if policy.follow_workloads && !policy.persist_drain {
+                return Err(format!(
+                    "{}: follow_workloads requires persist_drain",
+                    mount.name
+                ));
+            }
             if policy.wait_for_reconnect && !policy.persist_drain {
                 return Err(format!(
                     "{}: wait_for_reconnect requires persist_drain",
@@ -486,7 +500,7 @@ impl Config {
                 ));
             }
         }
-        Ok(config)
+        Ok(self)
     }
 
     pub fn drain_group(&self, name: &str) -> Option<&Service> {
@@ -626,6 +640,7 @@ mod tests {
             Some(DrainMode::Force)
         );
         for invalid in [
+            automatic.replace("auto_drain =", "follow_workloads = true\nauto_drain ="),
             automatic.replace("'term'", "true"),
             automatic.replace(&format!("'{id}'"), ""),
             automatic.replace("escalate_after_secs = 180", "escalate_after_secs = 59"),

@@ -12,6 +12,7 @@ pub struct Automatic {
     batch: Option<Batch>,
     status: Option<&'static str>,
     journal: Option<journal::Journal>,
+    enrollment_error: Option<String>,
 }
 
 struct Batch {
@@ -62,6 +63,12 @@ impl Batch {
                 if process(p.pid)?.0 != *p || handles.insert(p.pid, fd).is_some() {
                     return Err("changed or duplicate drain process".into());
                 }
+            }
+        }
+        if mount.recovery.follow_workloads {
+            protection::group_state(group, true)?;
+            if crate::workloads::running()? != mount.recovery.drain_containers {
+                return Err("Docker inventory changed during enrollment".into());
             }
         }
         Ok(Self {
@@ -241,6 +248,7 @@ impl Automatic {
             mode,
             batch: None,
             journal: None,
+            enrollment_error: None,
             status: None,
         })
     }
@@ -266,16 +274,64 @@ impl Automatic {
                 .is_some_and(|r| r.starting())
     }
 
-    pub fn enable_checkpoint(&mut self, config: &Config, store: &Store) -> Result<(), String> {
+    pub fn enable_checkpoint(&mut self, config: &mut Config, store: &Store) -> Result<(), String> {
         let mount = config
             .mounts
             .iter()
             .find(|m| m.name == self.name)
             .ok_or("unknown auto drain volume")?;
         if mount.recovery.persist_drain {
-            self.journal = Some(journal::Journal::open(store.clone(), mount)?);
+            self.journal = Some(journal::Journal::open(store.clone(), config, &self.name)?);
         }
         Ok(())
+    }
+
+    pub fn refresh(
+        &mut self,
+        base: &Config,
+        live: &mut Config,
+        reports: &[Report<'_>],
+        services: &protection::Controller,
+    ) {
+        let Some((mount, group)) = crate::workloads::tracked(base) else {
+            return;
+        };
+        if services.stop_recorded(group)
+            || !reports
+                .iter()
+                .any(|r| r.name == mount.name && r.state == State::Matched)
+        {
+            return;
+        }
+        match crate::workloads::discover(base, reports) {
+            Ok(next) => {
+                let (old, old_group) = crate::workloads::tracked(live).unwrap();
+                let (new, new_group) = crate::workloads::tracked(&next).unwrap();
+                if old.recovery.drain_containers != new.recovery.drain_containers
+                    || old_group.members != new_group.members
+                {
+                    eprintln!(
+                        "mountguard: {}: checking changed workload inventory ({} containers, {} group members)",
+                        self.name,
+                        new.recovery.drain_containers.len(),
+                        new_group.members.len()
+                    );
+                    self.clear();
+                    *live = next;
+                }
+                self.enrollment_error = None;
+            }
+            Err(error) => {
+                if self.enrollment_error.as_ref() != Some(&error) {
+                    eprintln!(
+                        "mountguard: {}: workload enrollment deferred ({error})",
+                        self.name
+                    );
+                }
+                self.enrollment_error = Some(error);
+                self.batch = None;
+            }
+        }
     }
 
     pub fn starting(
@@ -432,13 +488,17 @@ impl Automatic {
         {
             journal.commit(None)?;
         }
-        if stamp.is_some() {
+        if stamp.is_some() && self.enrollment_error.is_none() {
             match Batch::capture(config, mount, group) {
                 Ok(batch) if current(&batch) => {
                     if let Some(journal) = &mut self.journal {
                         journal.arm(
                             r.mount_id.ok_or("missing healthy mount ID")?,
                             &batch.witnesses,
+                            mount
+                                .recovery
+                                .follow_workloads
+                                .then(|| group.members.clone()),
                         )?;
                     }
                     self.batch = Some(batch);

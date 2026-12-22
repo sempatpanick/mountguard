@@ -225,7 +225,11 @@ fn drained_stop_failure(fields: &HashMap<&str, &str>, stamp: u64) -> bool {
 }
 
 pub(crate) fn membership(target: &Service) -> Result<(), String> {
-    let output = run(
+    group_links(target, &read_links(target)?)
+}
+
+fn read_links(target: &Service) -> Result<String, String> {
+    run(
         Backend::Systemd,
         &[
             "show",
@@ -237,8 +241,22 @@ pub(crate) fn membership(target: &Service) -> Result<(), String> {
             "--",
             &target.name,
         ],
-    )?;
-    group_links(target, &output)
+    )
+}
+
+pub(crate) fn current_members(target: &Service) -> Result<Vec<String>, String> {
+    let output = read_links(target)?;
+    let mut candidate = target.clone();
+    candidate.members = output
+        .lines()
+        .find_map(|line| line.strip_prefix("ConsistsOf="))
+        .ok_or("missing group membership")?
+        .split_whitespace()
+        .map(String::from)
+        .collect();
+    candidate.members.sort();
+    group_links(&candidate, &output)?;
+    Ok(candidate.members)
 }
 
 fn group_links(target: &Service, output: &str) -> Result<(), String> {
