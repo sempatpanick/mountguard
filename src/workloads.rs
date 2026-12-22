@@ -38,6 +38,9 @@ pub fn resolve(base: &Config, ids: Vec<String>, members: Vec<String>) -> Result<
         .allow_loss_failures
         .retain(|name| target.members.contains(name));
     target
+        .allow_loss_exit_one
+        .retain(|name| target.members.contains(name));
+    target
         .allow_failed_stops
         .retain(|name| target.members.contains(name));
     candidate.validate()
@@ -91,6 +94,9 @@ mod tests {
         base.services[0]
             .allow_loss_failures
             .push("old.service".into());
+        base.services[0]
+            .allow_loss_exit_one
+            .push("old.service".into());
         base.validate().unwrap()
     }
 
@@ -105,6 +111,7 @@ mod tests {
         assert_eq!(effective.mounts[0].recovery.drain_containers, ids);
         assert_eq!(effective.services[0].members, members);
         assert!(effective.services[0].allow_loss_failures.is_empty());
+        assert!(effective.services[0].allow_loss_exit_one.is_empty());
         assert_eq!(base.services[0].allow_loss_failures, ["old.service"]);
         assert_eq!(base.mounts[0].recovery.drain_containers.len(), 1);
     }

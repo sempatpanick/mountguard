@@ -467,7 +467,7 @@ fn diagnose(cli: &Cli, config: &Config) -> Result<u8, String> {
                     ownership::check(config)?;
                 }
                 if let Ok(reports) = sample {
-                    recovery.refresh_workloads(config, &mut live, reports, &controller);
+                    recovery.refresh_workloads(config, &mut live, reports, &controller)?;
                 }
                 let config = &live;
                 if *manage_services || *dry_run {

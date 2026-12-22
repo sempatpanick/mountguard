@@ -151,7 +151,7 @@ impl Journal {
 }
 
 impl Record {
-    fn restore_config(&self, config: &mut Config, name: &str) -> Result<(), String> {
+    pub(super) fn restore_config(&self, config: &mut Config, name: &str) -> Result<(), String> {
         let candidate = match &self.members {
             Some(members) => crate::workloads::resolve(
                 config,

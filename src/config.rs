@@ -37,6 +37,8 @@ pub struct Service {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow_loss_failures: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_loss_exit_one: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resume_services: Vec<String>,
     #[serde(default)]
     pub members: Vec<String>,
@@ -284,6 +286,17 @@ impl Config {
                 {
                     return Err(format!(
                         "{name}: allow_loss_failures needs a unique service in the overlay recovery group"
+                    ));
+                }
+            }
+            let mut exit_one = HashSet::new();
+            for member in &service.allow_loss_exit_one {
+                if !service.allow_loss_failures.contains(member)
+                    || !exit_one.insert(member)
+                    || DOCKER_UNITS.contains(&member.as_str())
+                {
+                    return Err(format!(
+                        "{name}: allow_loss_exit_one requires distinct non-runtime services listed in allow_loss_failures"
                     ));
                 }
             }
@@ -540,6 +553,23 @@ mod tests {
                     .unwrap()
                     .contains("io_timeout_secs")
             );
+        }
+    }
+
+    #[test]
+    fn exit_one_requires_an_explicit_application_loss_exception() {
+        let policy = include_str!("../examples/persistent-drain.toml")
+            .replace("members = [", "members = ['app.service', 'other.service', ")
+            + "\nallow_loss_failures = ['app.service','docker.service']\n";
+        let parse = |list: &str| Config::parse(&format!("{policy}allow_loss_exit_one = [{list}]"));
+        assert!(parse("'app.service'").is_ok());
+        for bad in [
+            "'other.service'",
+            "'docker.service'",
+            "'missing.service'",
+            "'app.service','app.service'",
+        ] {
+            assert!(parse(bad).unwrap_err().contains("allow_loss_exit_one"));
         }
     }
 

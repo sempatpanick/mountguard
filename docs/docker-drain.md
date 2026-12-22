@@ -21,6 +21,15 @@ Ordinary unmounts can propagate to shared peers. Review that propagation before 
 
 Failed services block release by default. An optional `allow_loss_failures` on the group accepts SIGBUS for explicitly listed member services. It also accepts exit status 1 or 2 for `docker.service` and `containerd.service` when each affected unit is explicitly listed. These statuses alone cannot establish the cause. Each failure must be from the retained activation or later. The daemon must have no main PID, control PID or job before a persisted drain. Its cgroup must also be empty before remount or restart. No failed flag is reset. If a requested start fails and fresh inspection shows another disk loss, the watcher can carry the prior activation through one more verified stop before requiring healthy group evidence again.
 
+An application may report a generic exit status 1 after a storage error. If you have reviewed that behavior, list its service in **both** `allow_loss_failures` and `allow_loss_exit_one`. For example, a group with an existing `worker.service` member can use these settings in its `[[services]]` table.
+
+```toml
+allow_loss_failures = ["docker.service", "containerd.service", "worker.service"]
+allow_loss_exit_one = ["worker.service"]
+```
+
+This exception applies only to a failed, fully released service with a normal exit code of 1 at or after the retained group activation. An unrelated application failure can have the same status. The option defaults to empty, excludes Docker and containerd, and changes the checkpoint policy. Review existing state before enabling it.
+
 For an incident that predates the running watcher, independently verify the old mount ID and major/minor in host mountinfo, the returned UUID and the retained target activation. Preview with `mountguard -c FILE release-overlays --mount NAME --mount-id ID --device MAJOR:MINOR --activation MICROSECONDS`. Use the target's `ActiveEnterTimestampMonotonic` value. Only after review, stop the competing recovery watcher and repeat with `--apply`. This command takes the recovery lock and releases the verified tree only. It leaves checkpoints, mounting and service startup to the operator. Keep the old state for review when changing policy.
 
 ## Prepare on healthy storage
@@ -89,6 +98,8 @@ Use `follow_workloads = true` in `[mounts.recovery]` only when the entire local 
 On healthy polls the watcher compares full local Docker IDs and the target's service membership. A service must appear in both the start dependencies and the stop group. Changes to sockets or mounts, removal of Docker or containerd, empty inventories and conflicting units are refused. New services receive no failure exceptions. All members must be active to arm. A service restart can temporarily disarm cleanup.
 
 After a change the watcher verifies the complete group, direct device mounts, private PID namespaces, shims and live process handles again. It records verified members and container identities together in `automatic-drain.json`. The TOML stays unchanged. During loss the controller uses the last verified inventory, including after a same-boot restart. It never learns new tasks or changes the stop group during an outage. A loss during deployment can still require manual recovery.
+
+If Docker or systemd changes during a poll, the watcher drops its live handles. When enrollment fails it rechecks the disk before clearing the last verified inventory. A failed or ambiguous read preserves that checkpoint. After confirmed loss, the same checks used for a watcher restart apply, including the saved membership, daemon invocations and every remaining process identity. Unknown tasks still block cleanup.
 
 Run `mountguard -c "$cfg" audit` on healthy storage to test enrollment. Check the recovery journal for `automatic drain armed` after deployment. If enrollment fails, inspect the service links, Docker root, membership and the reported verification error.
 

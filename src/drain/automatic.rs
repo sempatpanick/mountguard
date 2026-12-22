@@ -26,6 +26,17 @@ struct Sent {
     signal: i32,
 }
 
+// A container may exit after the poll but before Docker or systemd replies.
+// Only a second successful read can distinguish healthy churn from a disk
+// disappearing mid-poll. An ambiguous inspection never authorizes a signal.
+fn confirmed_healthy(name: &str, fresh: &crate::watch::Sample<'_>) -> bool {
+    fresh.as_ref().is_ok_and(|reports| {
+        reports
+            .iter()
+            .any(|r| r.name == name && r.state == State::Matched)
+    })
+}
+
 /// Check the complete healthy cohort without retaining handles or sending signals.
 pub fn preflight(config: &Config, mount: &Mount) -> Result<(), String> {
     host()?;
@@ -292,16 +303,30 @@ impl Automatic {
         live: &mut Config,
         reports: &[Report<'_>],
         services: &protection::Controller,
-    ) {
+    ) -> Result<(), String> {
         let Some((mount, group)) = crate::workloads::tracked(base) else {
-            return;
+            return Ok(());
         };
+        // Discovery may have proposed a new inventory without completing
+        // enrollment. Restore exactly the last committed membership on loss,
+        // just as Journal::open does after a same-boot watcher restart.
+        if self.batch.is_none()
+            && reports.iter().any(|r| {
+                r.name == mount.name && matches!(r.state, State::Missing | State::DeviceMissing)
+            })
+            && let Some(record) = self.journal.as_ref().and_then(|j| j.saved.as_ref())
+        {
+            let mut verified = base.clone();
+            record.restore_config(&mut verified, &mount.name)?;
+            *live = verified;
+            return Ok(());
+        }
         if services.stop_recorded(group)
             || !reports
                 .iter()
                 .any(|r| r.name == mount.name && r.state == State::Matched)
         {
-            return;
+            return Ok(());
         }
         match crate::workloads::discover(base, reports) {
             Ok(next) => {
@@ -332,6 +357,7 @@ impl Automatic {
                 self.batch = None;
             }
         }
+        Ok(())
     }
 
     pub fn starting(
@@ -479,15 +505,6 @@ impl Automatic {
             return Ok(());
         }
         self.batch = None;
-        if let Some(journal) = &mut self.journal
-            && journal
-                .saved
-                .as_ref()
-                .is_some_and(|record| !record.starting())
-            && !services.stop_recorded(group)
-        {
-            journal.commit(None)?;
-        }
         if stamp.is_some() && self.enrollment_error.is_none() {
             match Batch::capture(config, mount, group) {
                 Ok(batch) if current(&batch) => {
@@ -510,6 +527,25 @@ impl Automatic {
                 }
                 _ => (),
             }
+        }
+        // Replace an armed checkpoint atomically on success above. On failure
+        // drop the live handles, but retain evidence if loss raced inspection.
+        // restore() must still verify loss, runtime stamps and process identity.
+        if let Some(journal) = &mut self.journal
+            && journal
+                .saved
+                .as_ref()
+                .is_some_and(|record| !record.starting())
+            && !services.stop_recorded(group)
+        {
+            if !confirmed_healthy(&self.name, &crate::snapshot(config)) {
+                self.status(
+                    "drain evidence retained pending storage verification",
+                    events,
+                );
+                return Ok(());
+            }
+            journal.commit(None)?;
         }
         self.status("automatic drain disarmed", events);
         Ok(())
@@ -566,6 +602,30 @@ impl Automatic {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_enrollment_needs_a_fresh_healthy_read_to_revoke_evidence() {
+        let cfg = Config::parse(include_str!("../../examples/persistent-drain.toml")).unwrap();
+        assert!(!confirmed_healthy(
+            "data",
+            &Err("mount table changed".into())
+        ));
+        assert!(!confirmed_healthy("data", &Ok(vec![])));
+        for state in [
+            State::Missing,
+            State::DeviceMissing,
+            State::IoError,
+            State::IoTimeout,
+            State::ReadOnly,
+            State::WrongDevice,
+            State::Matched,
+        ] {
+            let mut r = crate::diagnostics::inspect(&cfg.mounts[0], &[], |_, _| unreachable!());
+            r.state = state;
+            let sample = Ok(vec![r]);
+            assert_eq!(confirmed_healthy("data", &sample), state == State::Matched);
+            assert!(!confirmed_healthy("other", &sample));
+        }
+    }
     #[test]
     fn absent_or_mismatched_mode_never_arms() {
         let mut cfg = Config::parse(include_str!("../../examples/migration.toml")).unwrap();

@@ -44,14 +44,29 @@ set -eu
 for unit do :; done
 case "$*" in
     *BindsTo,After*)
+        # The outer poll already matched. Lose the read marker during the
+        # service check, before the watcher can refresh its process handles.
+        if test -f race-poll; then
+            mv data/.mountguard-probe raced-probe
+            rm race-poll
+        fi
         echo "BindsTo=$(cat unit).mount"
         echo "After=$(cat unit).mount" ;;
     *Wants,Requires,ConsistsOf*)
-        echo 'Wants=docker.service containerd.service docker.socket'
-        echo 'ConsistsOf=docker.service containerd.service docker.socket' ;;
+        members='docker.service containerd.service docker.socket'
+        if test -f app-member; then members="$members worker.service"; fi
+        echo "Wants=$members"
+        echo "ConsistsOf=$members" ;;
     *' show '*)
         echo "Id=$unit"
-        if test -f crashed && { test "$unit" = docker.service || test "$unit" = containerd.service; }; then
+        if test "$unit" = worker.service && test "$(cat status)" = inactive; then
+            echo ActiveState=failed
+            echo SubState=failed
+            echo Result=exit-code
+            echo ExecMainCode=1
+            echo ExecMainStatus=1
+            echo ExecMainExitTimestampMonotonic=50
+        elif test -f crashed && { test "$unit" = docker.service || test "$unit" = containerd.service; }; then
             echo ActiveState=failed
             echo SubState=failed
             echo Result=exit-code
@@ -152,7 +167,10 @@ if test -n "${spare:-}"; then
     sed -i '/^enabled=true/a cleanup_overlays=true' policy
     sed -i '/^enabled=true/a persist_drain=true' policy
     sed -i '/^enabled=true/a wait_for_reconnect=true' policy
-    sed -i '/^manage=true/a allow_loss_failures=["docker.service","containerd.service"]' policy
+    touch app-member
+    sed -i '/^members=/s/\]$/,"worker.service"]/' policy
+    sed -i '/^manage=true/a allow_loss_failures=["docker.service","containerd.service","worker.service"]' policy
+    sed -i '/^manage=true/a allow_loss_exit_one=["worker.service"]' policy
     overlay_flag=--cleanup-overlays
     extra_cohort healthy
     extras=$(awk '{printf ",\"%s\"", $1}' extra.rows)
@@ -198,6 +216,17 @@ if drain --record; then exit 1; fi
 if test -n "${spare:-}"; then
     test -s state/automatic-drain.json
     stop_watcher
+    # Replay an interrupted poll using an independent copy of the same-boot
+    # checkpoint. The next confirmed loss must still be able to restore it.
+    mkdir -m700 race
+    cp -p state/automatic-drain.json race/
+    touch race-poll
+    "$mg" -c policy watch --recover --manage-services --auto-drain force --cleanup-overlays \
+        --state-dir "$dir/race" --count 1 >race/report 2>race/log
+    grep -q 'drain evidence retained pending storage verification' race/log
+    cmp state/automatic-drain.json race/automatic-drain.json
+    mv raced-probe "$marker"
+    kill -0 "$init"
     exit_healthy_extras
 fi
 # With the runtime down, a changed activation must still prevent action.

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.4.1 — 2026-12-22
+
+- Keep the last verified Docker inventory when a disk drops out during enrollment. Replace it only after successful capture, or retire it after a fresh healthy storage check. Revalidate the saved membership and remaining processes before cleanup.
+- Add `allow_loss_exit_one` for named application services that exit with status 1 during a storage outage. The default failure policy is unchanged.
+
 ## 1.4.0 — 2026-12-22
 
 - Add opt-in `follow_workloads` for dedicated Docker hosts. The watcher can enroll recreated containers and updated systemd service membership on healthy storage, then reuse the verified inventory during a same-boot outage.

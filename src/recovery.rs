@@ -182,10 +182,11 @@ impl Controller {
         live: &mut Config,
         reports: &[Report<'_>],
         services: &crate::protection::Controller,
-    ) {
+    ) -> Result<(), String> {
         if let Some(auto) = &mut self.automatic {
-            auto.refresh(base, live, reports, services);
+            auto.refresh(base, live, reports, services)?;
         }
+        Ok(())
     }
 
     pub fn blocked(&self, name: &str) -> bool {

@@ -124,7 +124,9 @@ fn check_members(target: &Service, running: bool, activation: Option<u64>) -> Re
             || (fields.get("ActiveState") != Some(&expected)
                 && !activation.is_some_and(|stamp| {
                     target.allow_loss_failures.contains(member)
-                        && loss_failure(member, &fields, stamp)
+                        && (loss_failure(member, &fields, stamp)
+                            || (target.allow_loss_exit_one.contains(member)
+                                && loss_exit_one(&fields, stamp)))
                 })
                 && !exception.is_some_and(|stamp| drained_stop_failure(&fields, stamp)))
         {
@@ -176,7 +178,17 @@ fn loss_failure(member: &str, fields: &HashMap<&str, &str>, stamp: u64) -> bool 
     drained(fields) && loss_exit(member, fields, stamp)
 }
 
-pub(crate) fn loss_exit(member: &str, fields: &HashMap<&str, &str>, stamp: u64) -> bool {
+// Generic exit 1 is ambiguous. Require a second opt-in and a fully released
+// member, and never extend the daemon exceptions used before draining.
+fn loss_exit_one(fields: &HashMap<&str, &str>, stamp: u64) -> bool {
+    drained(fields)
+        && failed_since(fields, stamp)
+        && fields.get("Result") == Some(&"exit-code")
+        && fields.get("ExecMainCode") == Some(&"1")
+        && fields.get("ExecMainStatus") == Some(&"1")
+}
+
+fn failed_since(fields: &HashMap<&str, &str>, stamp: u64) -> bool {
     let get = |key| fields.get(key).copied();
     stamp > 0
         && get("ActiveState") == Some("failed")
@@ -184,6 +196,11 @@ pub(crate) fn loss_exit(member: &str, fields: &HashMap<&str, &str>, stamp: u64) 
         && get("ExecMainExitTimestampMonotonic")
             .and_then(|s| s.parse::<u64>().ok())
             .is_some_and(|exit| exit >= stamp)
+}
+
+pub(crate) fn loss_exit(member: &str, fields: &HashMap<&str, &str>, stamp: u64) -> bool {
+    let get = |key| fields.get(key).copied();
+    failed_since(fields, stamp)
         && match (get("Result"), get("ExecMainCode"), get("ExecMainStatus")) {
             (Some("signal"), Some("2"), Some("7")) | (Some("core-dump"), Some("3"), Some("7")) => {
                 true
@@ -735,6 +752,23 @@ mod tests {
         assert!(!loss_failure("docker.service", &fields, 42));
         fields.insert("ExecMainStatus", "1");
         assert!(!loss_failure("worker.service", &fields, 42));
+        assert!(loss_exit_one(&fields, 42));
+        assert!(!loss_exit_one(&fields, 0));
+        assert!(!loss_exit_one(&fields, 51));
+        for (key, value) in [
+            ("Job", "12"),
+            ("ControlGroup", "/busy"),
+            ("ControlPID", "21"),
+            ("MainPID", "1"),
+            ("ExecMainStatus", "2"),
+            ("ExecMainCode", "2"),
+            ("ActiveState", "active"),
+            ("Result", "timeout"),
+        ] {
+            let mut bad = fields.clone();
+            bad.insert(key, value);
+            assert!(!loss_exit_one(&bad, 42));
+        }
         assert!(!loss_failure("docker.service", &fields, 0));
     }
 
@@ -748,6 +782,7 @@ mod tests {
             resume_after_loss: false,
             allow_failed_stops: vec![],
             allow_loss_failures: vec![],
+            allow_loss_exit_one: vec![],
             resume_services: vec![],
             members: vec![],
             tcp_port: None,
