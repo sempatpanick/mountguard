@@ -59,6 +59,16 @@ enum Outcome {
     Attempted(&'static str),
 }
 
+fn retry_delay(policy: &Recovery, attempts: u32) -> Option<u64> {
+    if attempts == 0 {
+        None
+    } else if attempts >= policy.max_attempts {
+        policy.retry_until_success.then_some(policy.max_delay_secs)
+    } else {
+        Some((policy.initial_delay_secs << (attempts - 1)).min(policy.max_delay_secs))
+    }
+}
+
 impl Incident {
     fn step(
         &mut self,
@@ -67,7 +77,7 @@ impl Incident {
         schedule: &mut Schedule,
         attempt: impl FnOnce() -> Outcome,
     ) -> Option<(&'static str, Option<u64>)> {
-        if self.attempts >= policy.max_attempts {
+        if self.attempts >= policy.max_attempts && !policy.retry_until_success {
             return None;
         }
         if let Some(deadline) = self.next
@@ -84,15 +94,13 @@ impl Incident {
                 Some((reason, None))
             }
             Outcome::Attempted(result) => {
-                self.attempts += 1;
+                self.attempts = (self.attempts + 1).min(policy.max_attempts);
                 self.blocked = None;
                 schedule.verify = true;
-                if self.attempts == policy.max_attempts {
+                let Some(seconds) = retry_delay(policy, self.attempts) else {
                     self.next = None;
                     return Some((result, None));
-                }
-                let seconds =
-                    (policy.initial_delay_secs << (self.attempts - 1)).min(policy.max_delay_secs);
+                };
                 let delay = Duration::from_secs(seconds);
                 self.next = Some(Instant::now() + delay);
                 sooner(schedule, delay);
@@ -126,6 +134,14 @@ enum Reconnect {
 }
 
 impl Saved {
+    // Only a completely unmounted target can outlive the teardown deadline.
+    // This never renews permission to signal a process or detach a mount.
+    fn mount_only(&self, policy: &Recovery, state: State, now: u64) -> bool {
+        policy.retry_until_success
+            && state == State::Missing
+            && (self.paused || self.mount_deadline(policy).is_some_and(|end| now >= end))
+    }
+
     // A return can grant one new window for filesystem work only. Never
     // change 'since': the signal deadline and teardown age depend on it.
     fn mount_deadline(&self, policy: &Recovery) -> Option<u64> {
@@ -224,16 +240,33 @@ impl Controller {
             .find(|(m, _)| m.name == *name)
             .ok_or("missing auto-drain report")?;
         let store = self.store.as_ref().ok_or("missing checkpoint storage")?;
-        breaker.observe(store, r.state)?;
+        let delay = mount
+            .recovery
+            .retry_until_success
+            .then_some(mount.recovery.max_delay_secs);
+        breaker.observe(store, r.state, delay.map(Duration::from_secs))?;
         if breaker.open() && !self.breaker_announced {
             announce(
                 events,
                 mount,
                 0,
-                "disconnect circuit breaker open, remount and workload starts paused for review",
-                None,
+                if delay.is_some() {
+                    "repeated disconnects, cooling down before retry"
+                } else {
+                    "disconnect circuit breaker open, remount and workload starts paused for review"
+                },
+                delay,
             );
             self.breaker_announced = true;
+        } else if !breaker.open() && self.breaker_announced {
+            announce(
+                events,
+                mount,
+                0,
+                "disconnect cooldown complete, rechecking storage",
+                None,
+            );
+            self.breaker_announced = false;
         }
         if let Some(auto) = &mut self.automatic {
             auto.check_delivery()?;
@@ -288,12 +321,8 @@ impl Controller {
                     return Err("invalid reconnect checkpoint".into());
                 }
                 // A restart can extend a delay but must never shorten it.
-                let next = if s.attempts > 0 && s.attempts < p.max_attempts {
-                    let delay = (p.initial_delay_secs << (s.attempts - 1)).min(p.max_delay_secs);
-                    Some(Instant::now() + Duration::from_secs(delay))
-                } else {
-                    None
-                };
+                let next = retry_delay(p, s.attempts)
+                    .map(|delay| Instant::now() + Duration::from_secs(delay));
                 ctl.incidents.insert(
                     name.clone(),
                     Incident {
@@ -396,12 +425,18 @@ impl Controller {
                     continue;
                 }
             }
-            if saved.paused
-                || saved
-                    .mount_deadline(policy)
-                    .is_some_and(|end| now_secs() >= end)
+            let mount_only = saved.mount_only(policy, report.state, now_secs());
+            if !mount_only
+                && (saved.paused
+                    || saved
+                        .mount_deadline(policy)
+                        .is_some_and(|end| now_secs() >= end))
             {
-                let action = "recovery paused, inspect manually";
+                let action = if policy.retry_until_success {
+                    "teardown paused, waiting for host release before retry"
+                } else {
+                    "recovery paused, inspect manually"
+                };
                 if incident.blocked.replace(action) != Some(action) {
                     saved.paused = true;
                     announce(events, mount, incident.attempts, action, None);
@@ -409,11 +444,12 @@ impl Controller {
                 }
                 continue;
             }
-            if incident.attempts >= policy.max_attempts {
+            if incident.attempts >= policy.max_attempts && !policy.retry_until_success {
                 continue;
             }
             if !dry
                 && lost
+                && !mount_only
                 && let Some(auto) = &mut self.automatic
                 && let Some(limit) = policy.escalate_after_secs
                 && auto.waiting(
@@ -565,7 +601,13 @@ impl Controller {
                     previous_device.as_deref(),
                     || {
                         // Reserve before probing. A crash cannot restore a spent attempt.
-                        self.saved.get_mut(name).unwrap().attempts += 1;
+                        let record = self.saved.get_mut(name).unwrap();
+                        if matches!(record.reconnect, Some(Reconnect::Waiting)) {
+                            // A reboot lost the old stop handoff. An expired
+                            // wait must not coexist with a spent attempt.
+                            record.reconnect = None;
+                        }
+                        record.attempts = (record.attempts + 1).min(policy.max_attempts);
                         if let Some(store) = &self.store
                             && let Err(e) = store.save("recovery.json", &self.saved)
                         {
@@ -622,6 +664,7 @@ impl Controller {
                 }
             } else if let Some(state) = self.incidents.get_mut(&mount.name)
                 && state.attempts == mount.recovery.max_attempts
+                && !mount.recovery.retry_until_success
                 && state.blocked.is_none()
             {
                 let action = "retry budget exhausted, inspect manually";
@@ -981,6 +1024,72 @@ mod tests {
         assert_eq!(saved.mount_deadline(&policy), Some(2600));
         assert_eq!(saved.since, 100);
         assert!(!saved.can_wait(&policy, 2001));
+    }
+
+    #[test]
+    fn continuous_retry_caps_backoff_and_rechecks_even_after_restart() {
+        let policy = Recovery {
+            retry_until_success: true,
+            max_attempts: 3,
+            initial_delay_secs: 5,
+            max_delay_secs: 60,
+            ..Default::default()
+        };
+        let mut state = Incident::default();
+        let mut now = Instant::now();
+        for seconds in [5, 10, 60, 60, 60, 60] {
+            let mut schedule = Schedule::default();
+            assert_eq!(
+                state.step(&policy, now, &mut schedule, || Outcome::Attempted("failed")),
+                Some(("failed", Some(seconds)))
+            );
+            assert!(schedule.verify);
+            assert_eq!(retry_delay(&policy, state.attempts), Some(seconds));
+            assert!(state.attempts <= 3);
+            now = state.next.unwrap();
+            assert_eq!(
+                state.step(
+                    &policy,
+                    now - Duration::from_secs(1),
+                    &mut schedule,
+                    || panic!()
+                ),
+                None
+            );
+        }
+        assert_eq!(
+            state.step(&policy, now, &mut Schedule::default(), || Outcome::Blocked(
+                "unsafe"
+            )),
+            Some(("unsafe", None))
+        );
+    }
+
+    #[test]
+    fn expired_or_paused_incidents_can_only_retry_a_missing_mount() {
+        let mut policy = Recovery {
+            retry_until_success: true,
+            escalate_after_secs: Some(600),
+            ..Default::default()
+        };
+        let mut record = Saved {
+            since: 100,
+            ..Default::default()
+        };
+        assert!(!record.mount_only(&policy, State::Missing, 699));
+        assert!(record.mount_only(&policy, State::Missing, 700));
+        record.paused = true;
+        assert!(record.mount_only(&policy, State::Missing, 110));
+        for state in [
+            State::DeviceMissing,
+            State::WrongDevice,
+            State::ReadOnly,
+            State::Unknown,
+        ] {
+            assert!(!record.mount_only(&policy, state, 800));
+        }
+        policy.retry_until_success = false;
+        assert!(!record.mount_only(&policy, State::Missing, 800));
     }
 
     #[test]

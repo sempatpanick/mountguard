@@ -101,6 +101,8 @@ pub struct Recovery {
     pub follow_workloads: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub wait_for_reconnect: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub retry_until_success: bool,
     pub escalate_after_secs: Option<u64>,
     pub max_attempts: u32,
     pub initial_delay_secs: u64,
@@ -121,6 +123,7 @@ impl Default for Recovery {
             persist_drain: false,
             follow_workloads: false,
             wait_for_reconnect: false,
+            retry_until_success: false,
             escalate_after_secs: None,
             max_attempts: 3,
             initial_delay_secs: 5,
@@ -426,6 +429,12 @@ impl Config {
         let mut automatic = false;
         for mount in &config.mounts {
             let policy = &mount.recovery;
+            if policy.retry_until_success && !policy.wait_for_reconnect {
+                return Err(format!(
+                    "{}: retry_until_success requires wait_for_reconnect",
+                    mount.name
+                ));
+            }
             if policy.follow_workloads && !policy.persist_drain {
                 return Err(format!(
                     "{}: follow_workloads requires persist_drain",
@@ -616,6 +625,25 @@ mod tests {
             Config::parse(&reconnect(&persistent)).unwrap().mounts[0]
                 .recovery
                 .wait_for_reconnect
+        );
+        let continuous = persistent.replace(
+            "[mounts.recovery]",
+            "[mounts.recovery]\nretry_until_success = true",
+        );
+        assert!(
+            Config::parse(&continuous)
+                .unwrap_err()
+                .contains("wait_for_reconnect")
+        );
+        assert!(
+            Config::parse(&reconnect(&continuous)).unwrap().mounts[0]
+                .recovery
+                .retry_until_success
+        );
+        assert!(
+            !serde_json::to_string(&Config::parse(&reconnect(&persistent)).unwrap())
+                .unwrap()
+                .contains("retry_until_success")
         );
         assert!(
             Config::parse(&reconnect(&overlay))

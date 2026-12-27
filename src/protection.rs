@@ -208,6 +208,16 @@ pub(crate) fn loss_exit(member: &str, fields: &HashMap<&str, &str>, stamp: u64) 
             (Some("exit-code"), Some("1"), Some("1" | "2")) => {
                 matches!(member, "docker.service" | "containerd.service")
             }
+            // After a storage loss dockerd may time out stopping tasks that
+            // vanished with containerd. Only accept systemd's final SIGKILL
+            // after the observed activation actually began stopping.
+            (Some("timeout"), Some("2"), Some("9")) if member == "docker.service" => {
+                let timestamp = |k| get(k).and_then(|v| v.parse::<u64>().ok());
+                matches!(
+                    (timestamp("ActiveExitTimestampMonotonic"), timestamp("ExecMainExitTimestampMonotonic")),
+                    (Some(stop), Some(exit)) if stamp <= stop && stop <= exit
+                )
+            }
             _ => false,
         }
 }
@@ -710,6 +720,38 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docker_timeout_needs_a_correlated_stop_and_empty_cgroup() {
+        let fields = HashMap::from([
+            ("MainPID", "0"),
+            ("ControlPID", "0"),
+            ("ControlGroup", ""),
+            ("Job", ""),
+            ("SubState", "failed"),
+            ("ActiveState", "failed"),
+            ("Result", "timeout"),
+            ("ExecMainCode", "2"),
+            ("ExecMainStatus", "9"),
+            ("ActiveExitTimestampMonotonic", "45"),
+            ("ExecMainExitTimestampMonotonic", "50"),
+        ]);
+        assert!(loss_failure("docker.service", &fields, 42));
+        assert!(!loss_failure("containerd.service", &fields, 42));
+        for (key, value) in [
+            ("ActiveExitTimestampMonotonic", "41"),
+            ("ActiveExitTimestampMonotonic", "51"),
+            ("ExecMainStatus", "7"),
+            ("Result", "signal"),
+            ("ControlGroup", "/busy"),
+            ("Job", "2"),
+            ("MainPID", "3"),
+        ] {
+            let mut bad = fields.clone();
+            bad.insert(key, value);
+            assert!(!loss_failure("docker.service", &bad, 42));
+        }
+    }
 
     #[test]
     fn only_drained_failures_from_the_lost_activation_qualify() {

@@ -211,7 +211,7 @@ fn activation(unit: &str, output: &str, running: bool) -> Result<u64, String> {
 }
 
 fn units(group: &Service, running: bool, persistent: bool, stamp: u64) -> Result<Vec<u64>, String> {
-    const FIELDS: &str = "--property=Id,LoadState,ActiveState,SubState,MainPID,ControlPID,Job,ActiveEnterTimestampMonotonic,ExecMainStartTimestampMonotonic,ExecMainExitTimestampMonotonic,Result,ExecMainCode,ExecMainStatus";
+    const FIELDS: &str = "--property=Id,LoadState,ActiveState,SubState,MainPID,ControlPID,Job,ActiveEnterTimestampMonotonic,ActiveExitTimestampMonotonic,ExecMainStartTimestampMonotonic,ExecMainExitTimestampMonotonic,Result,ExecMainCode,ExecMainStatus";
     DOCKER_UNITS
         .into_iter()
         .chain([group.name.as_str()])

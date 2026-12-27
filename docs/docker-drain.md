@@ -21,6 +21,8 @@ Ordinary unmounts can propagate to shared peers. Review that propagation before 
 
 Failed services block release by default. An optional `allow_loss_failures` on the group accepts SIGBUS for explicitly listed member services. It also accepts exit status 1 or 2 for `docker.service` and `containerd.service` when each affected unit is explicitly listed. These statuses alone cannot establish the cause. Each failure must be from the retained activation or later. The daemon must have no main PID, control PID or job before a persisted drain. Its cgroup must also be empty before remount or restart. No failed flag is reset. If a requested start fails and fresh inspection shows another disk loss, the watcher can carry the prior activation through one more verified stop before requiring healthy group evidence again.
 
+For an allowlisted `docker.service`, a systemd stop timeout ending in SIGKILL also qualifies if the daemon left the active state during the observed group activation and exited at or after that stop. An unrelated SIGKILL or a live cgroup still blocks release.
+
 An application may report a generic exit status 1 after a storage error. If you have reviewed that behavior, list its service in **both** `allow_loss_failures` and `allow_loss_exit_one`. For example, a group with an existing `worker.service` member can use these settings in its `[[services]]` table.
 
 ```toml
@@ -115,7 +117,16 @@ The first observed return of the UUID device opens one new `escalate_after_secs`
 
 For `watch --auto-drain`, a verified attachment followed by a missing mount or missing block device counts as one loss. Repeated missing samples and failed read probes add no further losses. Three distinct losses in a rolling ten-minute window open the circuit breaker. It persists in `disconnects.json` in the state directory across successful short remounts and controller restarts. Keep that directory on persistent storage to retain it across reboots.
 
-The watcher continues observing and can finish authorized process cleanup. It blocks automated mount operations and managed starts for the affected volume. A healthy sample or restart cannot clear the latch. Stop the watcher, stabilize the connection, check filesystem and application consistency, and review the incident and signal logs. To reset the breaker, archive only `disconnects.json` outside the state directory while stopped. Other pauses and retry limits remain in effect. Revalidate the policy before restarting the watcher.
+By default the watcher continues observing and can finish authorized process cleanup. It blocks automated mount operations and managed starts for the affected volume. A healthy sample or restart cannot clear the latch. Stop the watcher, stabilize the connection, check filesystem and application consistency, and review the incident and signal logs. To reset the breaker, archive only `disconnects.json` outside the state directory while stopped. Other pauses and retry limits remain in effect. Revalidate the policy before restarting the watcher.
+
+### Continuous remount retries
+
+For a dedicated host where repeated automatic remounts are acceptable, enable `retry_until_success = true` alongside `wait_for_reconnect = true` in the [persistent drain policy](../examples/persistent-drain.toml). Review existing checkpoints before changing policy. Repeated disconnects can indicate failing hardware. A retry may replay a filesystem journal and resume writes.
+
+- After `max_attempts`, the counter stays capped and the watcher retries every `max_delay_secs` (60 by default). Failed prerequisites consume no attempts.
+- Three losses impose the same delay before releasing the oldest loss. A controller restart begins a full delay again. The cooldown uses a monotonic clock.
+- A deadline or pause still stops signals and stale unmounts. Once the host releases the mount completely, the watcher can retry a missing mount after all normal identity, release, namespace and orphan checks pass.
+- The watcher still needs a verified stop to resume services. Use a separate boot policy for the first activation. The [dedicated /srv example](../examples/srv-recovery/) also retries failed workload starts after storage verification.
 
 ## Manual recovery
 

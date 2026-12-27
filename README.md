@@ -133,7 +133,7 @@ Use [advanced recovery](docs/advanced-recovery.md) to persist retry limits, set 
 
 If Docker leaves processes behind after device loss, [unattended Docker drain](docs/docker-drain.md#unattended-recovery) can terminate explicitly authorized leftovers before remount and restart. It is disabled by default. Both graceful and forced termination can lose writes. Test with disposable storage before granting this authority.
 
-For a watcher that can restart while the disk is missing, see [persistent Docker recovery](docs/docker-drain.md#restart-during-a-storage-outage) and the [example policy](examples/persistent-drain.toml). Automatic drain pauses remounts and managed starts after three distinct losses in ten minutes. Investigate the storage connection before clearing that pause.
+For a watcher that can restart while the disk is missing, see [persistent Docker recovery](docs/docker-drain.md#restart-during-a-storage-outage) and the [example policy](examples/persistent-drain.toml). By default, automatic drain pauses remounts and managed starts after three distinct losses in ten minutes. Dedicated hosts can opt into [continuous remount retries](docs/docker-drain.md#continuous-remount-retries) with a cooldown. Investigate repeated disconnects even when recovery succeeds.
 
 On a dedicated Docker host, [follow workload changes](docs/docker-drain.md#follow-workload-changes) to recheck recreated containers and changes to the systemd target automatically. Fixed membership remains the default.
 

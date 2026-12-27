@@ -1,0 +1,11 @@
+[Unit]
+Description=Retry verified /srv workload startup after boot or storage loss
+Wants=mountguard-recovery.service
+After=mountguard-recovery.service local-fs.target systemd-udevd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/mountguard/srv-recovery/reconcile.py
+TimeoutStartSec=8min
+NoNewPrivileges=yes
+UMask=0077

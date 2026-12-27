@@ -20,6 +20,8 @@ persist_drain = true
 # follow_workloads = true
 # Allow a long power outage after verified shutdown, before the first attempt.
 # wait_for_reconnect = true
+# Keep retrying a released mount after the deadline. Requires wait_for_reconnect.
+# retry_until_success = true
 escalate_after_secs = 600
 drain_containers = ["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]
 

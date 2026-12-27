@@ -2,6 +2,7 @@
 //! remounts clear the normal retry budget, never the disconnect history.
 use crate::{diagnostics::State, state::Store};
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
 
 const WINDOW: u64 = 600;
 const LIMIT: usize = 3;
@@ -11,6 +12,8 @@ const LIMIT: usize = 3;
 pub struct Breaker {
     attached: bool,
     losses: Vec<u64>,
+    #[serde(skip)]
+    cooldown: Option<Instant>,
 }
 
 impl Breaker {
@@ -42,8 +45,32 @@ impl Breaker {
         true
     }
 
-    pub fn observe(&mut self, store: &Store, state: State) -> Result<(), String> {
-        if self.transition(state, crate::recovery::now_secs()) {
+    // A restart begins a full cooldown again. Clock synchronization at boot
+    // must neither skip the delay nor wedge recovery on a future timestamp.
+    fn cool_down(&mut self, delay: Option<Duration>, now: Instant) -> bool {
+        let Some(delay) = delay.filter(|_| self.open()) else {
+            return false;
+        };
+        if now < *self.cooldown.get_or_insert(now + delay) {
+            return false;
+        }
+        self.cooldown = None;
+        self.losses.remove(0);
+        true
+    }
+
+    pub fn observe(
+        &mut self,
+        store: &Store,
+        state: State,
+        delay: Option<Duration>,
+    ) -> Result<(), String> {
+        let changed = self.transition(state, crate::recovery::now_secs());
+        let resumed = self.cool_down(delay, Instant::now());
+        if resumed {
+            self.transition(state, crate::recovery::now_secs());
+        }
+        if changed || resumed {
             store.save("disconnects.json", self)?;
         }
         Ok(())
@@ -53,6 +80,27 @@ impl Breaker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cooldown_survives_a_restart_and_repeated_losses_are_throttled() {
+        let mut b = Breaker {
+            losses: vec![1, 2, 3],
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let delay = Duration::from_secs(60);
+        assert!(!b.cool_down(Some(delay), now));
+        b = serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
+        assert!(!b.cool_down(Some(delay), now + delay));
+        assert!(!b.cool_down(Some(delay), now + delay + Duration::from_secs(59)));
+        assert!(b.cool_down(Some(delay), now + delay * 2));
+        assert!(!b.open());
+        assert!(b.transition(State::Matched, 124));
+        assert!(b.transition(State::Missing, 125));
+        assert!(b.open());
+        assert!(!b.cool_down(None, now + delay * 99));
+        assert!(b.open());
+    }
+
     #[test]
     fn counts_distinct_losses_across_restarts_and_latches() {
         let mut breaker = Breaker::default();

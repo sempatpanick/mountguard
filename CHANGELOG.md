@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.2 — 2026-12-27
+
+- Add opt-in [continuous remount retries](docs/docker-drain.md#continuous-remount-retries) for persistent Docker recovery. With `retry_until_success` enabled, repeated disconnects trigger a cooldown and failed mount attempts continue at the maximum delay. Expired incidents can retry only after the host releases the mount.
+- Recognize a systemd stop timeout ending in SIGKILL for an allowlisted `docker.service`. Check the stop and exit timestamps against the observed activation and require full release before remounting.
+- Include a [dedicated /srv host example](examples/srv-recovery/) that retries workload startup after verified storage recovery and checks for previously running containers left interrupted by a Docker restart.
+
 ## 1.4.1 — 2026-12-22
 
 - Keep the last verified Docker inventory when a disk drops out during enrollment. Replace it only after successful capture, or retire it after a fresh healthy storage check. Revalidate the saved membership and remaining processes before cleanup.
